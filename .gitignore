@@ -1,0 +1,82 @@
+# dependencies
+node_modules/
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# testing
+/coverage
+/test-results/
+
+# next.js
+/.next/
+/out/
+
+# Serwist
+/public/sw*
+/public/swe-worker*
+
+# Local builds and disposable integration tests
+/build/
+
+# Generated workers and TypeScript
+/.generated/
+/public/alphatab/musicxml-compiler-worker.js
+next-env.d.ts
+
+# operator-created Storage byte backup artifacts
+/.storage-backups/
+
+# operator-created manual database and Storage backups (contain private data)
+/backups/
+
+# Local configuration, credentials and operator data
+.env*
+!/.env.example
+*.pem
+.DS_Store
+*.local
+*.key
+*.crt
+*.p12
+*.pfx
+*.dump
+*.backup
+*.sql.gz
+*.tar.gz
+*.zip
+!/public/downloads/musescore-plugins/ChoirspaceExportMeasurePlaybackMap.zip
+*.log
+*.har
+*.trace
+*.db
+*.sqlite*
+*.dmp
+*.bak
+*.pgpass
+*.keystore
+*.pgdump
+.vercel/
+.cache/
+.playwright/
+playwright-report/
+.storage-inventory/
+.score-loading-traces/
+*.tsbuildinfo
+.idea/
+.vscode/
+supabase/.temp/
+supabase/.branches/
+supabase/.cache/
+*.list
+*.partial/
+roles.sql
+storage/objects.ndjson
+.pnpm-store/
+Thumbs.db
+*.pyc
+__pycache__/

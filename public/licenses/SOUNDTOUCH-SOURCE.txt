@@ -1,0 +1,4512 @@
+SoundTouchJS 2.1.1 • MPL-2.0
+Unchanged TypeScript files used by the playback worklet, separated by source path.
+Checkout and build instructions accompany the complete source at
+https://github.com/cutterbl/SoundTouchJS/tree/d9e39a7ddcf74c7a145bbba45856f30068c82b79
+The full MPL-2.0 text is in /alphatab/LICENSE.
+
+===== packages/audio-worklet/src/constants.ts =====
+
+/**
+ * Registered processor identifier used by `AudioWorkletNode`.
+ *
+ * @remarks
+ * This constant is used to identify the SoundTouch processor module when registering and constructing nodes.
+ */
+export const PROCESSOR_NAME = 'soundtouch-processor';
+
+/**
+ * Default internal buffer strategy used when callers do not provide one.
+ *
+ * @remarks
+ * Determines the default buffer implementation for the SoundTouch processing pipeline.
+ */
+export const DEFAULT_SAMPLE_BUFFER_TYPE = 'circular';
+
+===== packages/audio-worklet/src/index.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Olli Parviainen
+ * Copyright (c) Ryan Berdeen
+ * Copyright (c) Jakub Fiala
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+/**
+ * Main entry point for the SoundTouch audio-worklet package.
+ *
+ * @remarks
+ * Re-exports the SoundTouchNode class, its options types, and the processor name constant for use in host applications.
+ */
+export { SoundTouchNode } from './SoundTouchNode.js';
+export type {
+  ProcessorMetrics,
+  SoundTouchNodeConstructorOptions,
+  SoundTouchNodeOptions,
+  StretchParameters,
+} from './SoundTouchNode.js';
+export { PROCESSOR_NAME } from './constants.js';
+export { processOffline } from './processOffline.js';
+export type { ProcessOfflineOptions } from './processOffline.js';
+
+===== packages/audio-worklet/src/processOffline.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import type {
+  RateTransposerInterpolationStrategy,
+  SampleBufferType,
+  StretchParameters,
+} from '@soundtouchjs/core';
+import { SoundTouchNode } from './SoundTouchNode.js';
+
+/**
+ * Options for `processOffline`.
+ *
+ * @remarks
+ * All audio transform parameters are optional and default to their neutral values
+ * (`pitch: 1.0`, `pitchSemitones: 0`, `playbackRate: 1.0`).
+ */
+export interface ProcessOfflineOptions {
+  /**
+   * The source audio buffer to process.
+   */
+  input: AudioBuffer;
+
+  /**
+   * URL or path to the SoundTouch processor script, passed to `SoundTouchNode.register`.
+   */
+  processorUrl: string | URL;
+
+  /**
+   * Pitch multiplier (1.0 = original pitch).
+   * @defaultValue 1.0
+   */
+  pitch?: number;
+
+  /**
+   * Pitch shift in semitones, combined with `pitch`.
+   * @defaultValue 0
+   */
+  pitchSemitones?: number;
+
+  /**
+   * Playback rate multiplier. Output length is scaled by `1 / playbackRate`.
+   * @defaultValue 1.0
+   */
+  playbackRate?: number;
+
+  /**
+   * Interpolation strategy to use in the rate transposer.
+   */
+  interpolationStrategy?: RateTransposerInterpolationStrategy;
+
+  /**
+   * WSOLA timing parameters to apply to the stretch stage.
+   */
+  stretchParameters?: StretchParameters;
+
+  /**
+   * Internal sample buffer strategy.
+   */
+  sampleBufferType?: SampleBufferType;
+}
+
+/**
+ * Renders audio through SoundTouch processing in an `OfflineAudioContext`.
+ *
+ * @remarks
+ * Creates an `OfflineAudioContext`, registers the processor module, builds the
+ * audio graph, applies all transform parameters, and returns the rendered
+ * `AudioBuffer`. The output length is estimated as
+ * `ceil(input.length / playbackRate)` to account for tempo changes.
+ *
+ * @param options Processing options including the input buffer and processor URL.
+ * @returns A Promise that resolves to the processed `AudioBuffer`.
+ *
+ * @example
+ * ```ts
+ * import { processOffline } from '@soundtouchjs/audio-worklet';
+ *
+ * const processed = await processOffline({
+ *   input: audioBuffer,
+ *   processorUrl: '/soundtouch-processor.js',
+ *   pitchSemitones: -3,
+ *   playbackRate: 1.2,
+ * });
+ * ```
+ */
+export async function processOffline(
+  options: ProcessOfflineOptions,
+): Promise<AudioBuffer> {
+  const {
+    input,
+    processorUrl,
+    pitch = 1.0,
+    pitchSemitones = 0,
+    playbackRate = 1.0,
+    interpolationStrategy,
+    stretchParameters,
+    sampleBufferType,
+  } = options;
+
+  const outputLength = Math.ceil(input.length / playbackRate);
+
+  const offlineCtx = new OfflineAudioContext(
+    input.numberOfChannels,
+    outputLength,
+    input.sampleRate,
+  );
+
+  await SoundTouchNode.register(offlineCtx, processorUrl);
+
+  const stNode = new SoundTouchNode({
+    context: offlineCtx,
+    interpolationStrategy,
+    sampleBufferType,
+  });
+
+  stNode.pitch.value = pitch;
+  stNode.pitchSemitones.value = pitchSemitones;
+  stNode.playbackRate.value = playbackRate;
+
+  if (stretchParameters) {
+    stNode.setStretchParameters(stretchParameters);
+  }
+
+  stNode.connect(offlineCtx.destination);
+
+  const source = offlineCtx.createBufferSource();
+  source.buffer = input;
+  source.playbackRate.value = playbackRate;
+  source.connect(stNode);
+  source.start(0);
+
+  return offlineCtx.startRendering();
+}
+
+===== packages/audio-worklet/src/processor.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import {
+  SoundTouchProcessorBase,
+  STANDARD_PARAMETER_DESCRIPTORS,
+} from '@soundtouchjs/worklet-base';
+import { DEFAULT_SAMPLE_BUFFER_TYPE } from './constants.js';
+import type { ProcessCoreResult } from '@soundtouchjs/worklet-base';
+import type {
+  RateTransposerInterpolationStrategy,
+  SampleBufferType,
+} from '@soundtouchjs/core';
+
+const PROCESSOR_NAME = 'soundtouch-processor';
+
+/**
+ * Constructor options passed by `SoundTouchNode` on initialization.
+ *
+ * @remarks
+ * Used to configure the processor's internal buffer strategy and interpolation strategy.
+ */
+interface ProcessorConstructorOptions {
+  processorOptions?: {
+    /** Preferred internal buffer strategy for the SoundTouch pipeline. */
+    sampleBufferType?: SampleBufferType;
+    /** Interpolation strategy for rate transposition. */
+    interpolationStrategy?: RateTransposerInterpolationStrategy;
+  };
+}
+
+/** Metrics snapshot sent from the processor to the main thread every 100 render blocks. */
+interface MetricsMessage {
+  type: 'metrics';
+  /** Frames available in the output buffer at the time of the last render block. */
+  framesBuffered: number;
+  /** Cumulative count of render blocks where the output buffer had fewer frames than requested. */
+  underrunCount: number;
+  /** Total render blocks processed since the processor was created. */
+  blockCount: number;
+  /** RMS of output block (last 128 frames, both channels averaged) */
+  outputRms: number;
+  /** Peak of output block (last 128 frames, both channels) */
+  outputPeak: number;
+}
+
+/**
+ * Audio render-thread processor that applies SoundTouch transformations to stereo blocks.
+ *
+ * @remarks
+ * Receives audio from the main thread, applies pitch, tempo, and rate transformations,
+ * and outputs processed stereo audio. Handles runtime strategy switching via messages.
+ */
+class SoundTouchProcessor extends SoundTouchProcessorBase {
+  /** Static AudioParam metadata consumed by the browser. */
+  static get parameterDescriptors() {
+    return STANDARD_PARAMETER_DESCRIPTORS;
+  }
+
+  /**
+   * @param options Worklet constructor options provided by the main thread.
+   *
+   * @remarks
+   * Unknown interpolation strategy ids are logged and coerced to `lanczos`
+   * so render-thread startup remains resilient.
+   */
+  constructor(options?: ProcessorConstructorOptions) {
+    super('[SoundTouchProcessor]', {
+      sampleRate,
+      sampleBufferType:
+        options?.processorOptions?.sampleBufferType ??
+        DEFAULT_SAMPLE_BUFFER_TYPE,
+      interpolationStrategy: SoundTouchProcessorBase.resolveStrategy(
+        options?.processorOptions?.interpolationStrategy,
+        '[SoundTouchProcessor]',
+      ),
+    });
+  }
+
+  protected onProcessComplete(result: ProcessCoreResult): void {
+    if (this._blockCount % 100 === 0) {
+      this.port.postMessage({
+        type: 'metrics',
+        framesBuffered: result.available,
+        underrunCount: this._underrunCount,
+        blockCount: this._blockCount,
+        outputRms: result.outputRms,
+        outputPeak: result.outputPeak,
+      } satisfies MetricsMessage);
+    }
+  }
+}
+
+registerProcessor(PROCESSOR_NAME, SoundTouchProcessor);
+
+===== packages/audio-worklet/src/SoundTouchNode.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import type {
+  InterpolationStrategyParams,
+  RateTransposerInterpolationStrategy,
+  SampleBufferType,
+  StretchParameters,
+} from '@soundtouchjs/core';
+export type { StretchParameters } from '@soundtouchjs/core';
+import { DEFAULT_SAMPLE_BUFFER_TYPE, PROCESSOR_NAME } from './constants.js';
+
+/**
+ * Snapshot of processor performance metrics received from the render thread.
+ *
+ * @remarks
+ * Emitted every 100 render blocks via the `metrics` CustomEvent on `SoundTouchNode`.
+ * Access the latest snapshot via `SoundTouchNode.metrics`.
+ */
+export interface ProcessorMetrics {
+  /** Frames available in the output buffer at the last render block. */
+  framesBuffered: number;
+  /** Cumulative render blocks where the output buffer had fewer frames than requested. */
+  underrunCount: number;
+  /** Total render blocks processed since the processor was created. */
+  blockCount: number;
+  /** RMS of output block (last 128 frames, both channels averaged) */
+  outputRms: number;
+  /** Peak of output block (last 128 frames, both channels) */
+  outputPeak: number;
+  /** `performance.now()` timestamp recorded on the main thread when the metrics arrived. */
+  timestamp: DOMHighResTimeStamp;
+}
+
+/**
+ * Construction options for `SoundTouchNode`.
+ *
+ * @remarks
+ * Used to configure the AudioWorkletNode and its processor, including buffer strategy and interpolation strategy.
+ */
+export interface SoundTouchNodeOptions {
+  /**
+   * Optional processor URL retained for caller-side convenience.
+   *
+   * @remarks
+   * Module registration is still performed through `SoundTouchNode.register`.
+   */
+  processorUrl?: string | URL;
+
+  /**
+   * Internal sample buffer strategy used inside the render-thread processor.
+   */
+  sampleBufferType?: SampleBufferType;
+
+  /**
+   * Interpolation strategy used by the internal rate transposer.
+   */
+  interpolationStrategy?: RateTransposerInterpolationStrategy;
+}
+
+/**
+ * Construction options for SoundTouchNode constructor.
+ * Extends SoundTouchNodeOptions with required context.
+ */
+export interface SoundTouchNodeConstructorOptions extends SoundTouchNodeOptions {
+  /**
+   * The AudioContext or OfflineAudioContext.
+   * @remarks
+   * Required for node construction; determines the audio graph context.
+   */
+  context: BaseAudioContext;
+
+  /**
+   * Number of output channels. Defaults to `2` (stereo).
+   *
+   * @remarks
+   * Set to `1` when connecting to a mono destination or a downstream
+   * node that only accepts a single channel. The processor always
+   * processes interleaved stereo internally; setting this to `1` tells
+   * the Web Audio graph to mix down to mono on the output side.
+   *
+   * Note: mono input is always supported regardless of this setting —
+   * the processor duplicates a single input channel to both sides of
+   * the stereo pipeline automatically.
+   */
+  outputChannelCount?: 1 | 2;
+}
+
+/**
+ * Main-thread AudioWorkletNode wrapper for SoundTouch audio processing.
+ *
+ * @remarks
+ * Provides AudioParam accessors for `pitch`, `pitchSemitones`, and
+ * `playbackRate`. Communicates with the render-thread processor for real-time
+ * audio transformation.
+ *
+ * @example
+ * const source = audioCtx.createBufferSource();
+ * source.connect(stNode);
+ *
+ * const stNode = new SoundTouchNode({ context: audioCtx });
+ * stNode.pitch.value = 1.2;
+ * source.playbackRate.value = 0.8;
+ * stNode.playbackRate.value = 0.8;
+ * stNode.pitchSemitones.value = -3;
+ */
+export class SoundTouchNode extends AudioWorkletNode {
+  /**
+   * The registered processor name for this node type.
+   */
+  static readonly processorName = PROCESSOR_NAME;
+
+  /**
+   * Registers the SoundTouch processor module with the given AudioContext.
+   *
+   * @remarks
+   * Must be called before creating SoundTouchNode instances. Loads the processor script into the AudioWorklet.
+   *
+   * @param context - The AudioContext or OfflineAudioContext
+   * @param processorUrl - URL or path to the processor script
+   */
+  static async register(
+    context: BaseAudioContext,
+    processorUrl: string | URL,
+  ): Promise<void> {
+    await context.audioWorklet.addModule(processorUrl);
+  }
+
+  /**
+   * Registers an interpolation strategy installer module in AudioWorkletGlobalScope.
+   *
+   * @remarks
+   * The module should call core registration APIs during evaluation.
+   * Loads a strategy plugin for use in the render-thread processor.
+   */
+  static async registerStrategyModule(
+    context: BaseAudioContext,
+    strategyModuleUrl: string | URL,
+  ): Promise<void> {
+    await context.audioWorklet.addModule(strategyModuleUrl);
+  }
+
+  private _lastMetrics: ProcessorMetrics | null = null;
+
+  /**
+   * Creates a SoundTouchNode instance.
+   * @param options - Node and processor configuration.
+   */
+  constructor({
+    context,
+    sampleBufferType,
+    interpolationStrategy,
+    outputChannelCount,
+  }: SoundTouchNodeConstructorOptions) {
+    super(context, PROCESSOR_NAME, {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [outputChannelCount ?? 2],
+      processorOptions: {
+        sampleBufferType: sampleBufferType ?? DEFAULT_SAMPLE_BUFFER_TYPE,
+        interpolationStrategy,
+      },
+    });
+
+    this.port.onmessage = (event: MessageEvent) => {
+      const message = event.data;
+      if (message?.type === 'metrics') {
+        const metrics: ProcessorMetrics = {
+          framesBuffered: message.framesBuffered,
+          underrunCount: message.underrunCount,
+          blockCount: message.blockCount,
+          outputRms: message.outputRms,
+          outputPeak: message.outputPeak,
+          timestamp: performance.now(),
+        };
+        this._lastMetrics = metrics;
+        this.dispatchEvent(new CustomEvent('metrics', { detail: metrics }));
+      }
+    };
+  }
+
+  /**
+   * Returns the most recent processor metrics snapshot, or `null` if no metrics have been received yet.
+   *
+   * @remarks
+   * Updated every 100 render blocks by the processor. Also dispatched as a `metrics` CustomEvent.
+   *
+   * @example
+   * stNode.addEventListener('metrics', (e) => {
+   *   console.log((e as CustomEvent<ProcessorMetrics>).detail.underrunCount);
+   * });
+   */
+  get metrics(): ProcessorMetrics | null {
+    return this._lastMetrics;
+  }
+
+  /**
+   * Pitch multiplier AudioParam (1.0 = original pitch).
+   * @returns The AudioParam controlling pitch.
+   */
+  get pitch(): AudioParam {
+    return this.parameters.get('pitch')!;
+  }
+
+  /**
+   * Pitch shift in semitones AudioParam (integer steps for musical key changes).
+   * @returns The AudioParam controlling pitch in semitones.
+   */
+  get pitchSemitones(): AudioParam {
+    return this.parameters.get('pitchSemitones')!;
+  }
+
+  /**
+   * Playback rate AudioParam. Set this to the same value as the source node's
+   * playbackRate so the processor can compensate pitch for tempo changes.
+   * @returns The AudioParam controlling playback rate.
+   */
+  get playbackRate(): AudioParam {
+    return this.parameters.get('playbackRate')!;
+  }
+
+  /**
+   * Switches interpolation strategy at runtime in the render-thread processor.
+   * @param strategy The new interpolation strategy to use.
+   */
+  setInterpolationStrategy(
+    strategy: RateTransposerInterpolationStrategy,
+  ): void {
+    this.port.postMessage({
+      type: 'set-interpolation-strategy',
+      strategy,
+    });
+  }
+
+  /**
+   * Applies a partial params update to the active interpolation strategy.
+   * @param params Partial set of parameters to update.
+   */
+  setInterpolationStrategyParams(
+    params: Partial<InterpolationStrategyParams>,
+  ): void {
+    this.port.postMessage({
+      type: 'set-interpolation-strategy-params',
+      params,
+    });
+  }
+
+  /**
+   * Applies a partial set of WSOLA timing parameters to the render-thread processor.
+   *
+   * @remarks
+   * The update is queued and applied at the next render-block boundary. Only the
+   * provided fields are updated; omitted fields remain unchanged. Pass `sequenceMs: 0`
+   * or `seekWindowMs: 0` to switch that dimension back to auto-calculation.
+   *
+   * @param params Partial WSOLA timing parameters to apply.
+   *
+   * @example
+   * stNode.setStretchParameters({ overlapMs: 12, quickSeek: false });
+   */
+  setStretchParameters(params: StretchParameters): void {
+    this.port.postMessage({
+      type: 'set-stretch-parameters',
+      params,
+    });
+  }
+}
+
+===== packages/core/src/AbstractSamplePipe.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Olli Parviainen
+ * Copyright (c) Ryan Berdeen
+ * Copyright (c) Jakub Fiala
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import type { SampleBuffer } from './SampleBuffer.js';
+
+export interface AbstractSamplePipeOptions<
+  TInputBuffer extends SampleBuffer,
+  TOutputBuffer extends SampleBuffer,
+> {
+  /** If true, initializes input and output buffers. */
+  createBuffers?: boolean;
+  /** Factory used to create input buffer instances. */
+  inputBufferFactory?: () => TInputBuffer;
+  /** Factory used to create output buffer instances. */
+  outputBufferFactory?: () => TOutputBuffer;
+}
+
+/**
+ * Abstract base class for sample processing pipes.
+ *
+ * @remarks
+ * Manages input and output buffers for audio sample processing chains. Subclasses should implement
+ * specific processing logic for audio transformation or analysis. This class is not intended to be used
+ * directly, but as a base for concrete audio processing stages.
+ *
+ * @typeParam TInputBuffer - Concrete input buffer type (defaults to the generic `SampleBuffer` contract).
+ * @typeParam TOutputBuffer - Concrete output buffer type (defaults to `TInputBuffer` so input/output share the same buffer type unless a subclass opts into different types).
+ */
+export default class AbstractSamplePipe<
+  TInputBuffer extends SampleBuffer = SampleBuffer,
+  TOutputBuffer extends SampleBuffer = TInputBuffer,
+> {
+  /**
+   * Input buffer for audio samples.
+   */
+  protected _inputBuffer: TInputBuffer | null;
+
+  /**
+   * Output buffer for processed audio samples.
+   */
+  protected _outputBuffer: TOutputBuffer | null;
+
+  /**
+   * Constructs an AbstractSamplePipe.
+   * @param options Constructor options.
+   *
+   * @remarks
+   * When `createBuffers` is true, both factories are required so subclasses can
+   * control exact buffer implementations without unsafe casting.
+   */
+  constructor({
+    createBuffers = false,
+    inputBufferFactory,
+    outputBufferFactory,
+  }: AbstractSamplePipeOptions<TInputBuffer, TOutputBuffer> = {}) {
+    if (createBuffers) {
+      if (!inputBufferFactory || !outputBufferFactory) {
+        throw new Error(
+          'buffer factories are required when createBuffers is true',
+        );
+      }
+      this._inputBuffer = inputBufferFactory();
+      this._outputBuffer = outputBufferFactory();
+    } else {
+      this._inputBuffer = null;
+      this._outputBuffer = null;
+    }
+  }
+
+  /**
+   * Gets the input buffer.
+   * @returns The current input buffer instance, or null if not set.
+   */
+  get inputBuffer(): TInputBuffer | null {
+    return this._inputBuffer;
+  }
+
+  /**
+   * Sets the input buffer.
+   * @param inputBuffer The new input buffer instance, or null to unset.
+   */
+  set inputBuffer(inputBuffer: TInputBuffer | null) {
+    this._inputBuffer = inputBuffer;
+  }
+
+  /**
+   * Gets the output buffer.
+   * @returns The current output buffer instance, or null if not set.
+   */
+  get outputBuffer(): TOutputBuffer | null {
+    return this._outputBuffer;
+  }
+
+  /**
+   * Sets the output buffer.
+   * @param outputBuffer The new output buffer instance, or null to unset.
+   */
+  set outputBuffer(outputBuffer: TOutputBuffer | null) {
+    this._outputBuffer = outputBuffer;
+  }
+
+  /**
+   * Clears both input and output buffers.
+   *
+   * @remarks
+   * Resets the state of both input and output buffers, if present, by calling their `clear()` methods.
+   */
+  clear(): void {
+    this._inputBuffer?.clear();
+    this._outputBuffer?.clear();
+  }
+}
+
+===== packages/core/src/CircularSampleBuffer.ts =====
+
+import type { SampleBuffer } from './SampleBuffer.js';
+
+const SAMPLES_PER_FRAME = 2;
+
+/**
+ * Circular frame buffer for interleaved stereo audio samples.
+ *
+ * @remarks
+ * Implements a ring buffer for stereo audio, where each frame consists of two contiguous float values (left, right).
+ * Maintains a movable read cursor and appends at the logical end. Capacity grows automatically as needed while preserving frame order.
+ * Used for efficient, low-latency audio processing where buffer wraparound and dynamic resizing are required.
+ */
+export default class CircularSampleBuffer implements SampleBuffer {
+  private _buffer: Float32Array;
+  private _capacityFrames: number;
+  private _readFrame: number;
+  private _frameCount: number;
+
+  /**
+   * @param capacityFrames Initial frame capacity before automatic growth.
+   */
+  constructor(capacityFrames = 2048) {
+    const normalizedCapacity = Math.max(1, Math.floor(capacityFrames));
+    this._capacityFrames = normalizedCapacity;
+    this._buffer = new Float32Array(normalizedCapacity * SAMPLES_PER_FRAME);
+    this._readFrame = 0;
+    this._frameCount = 0;
+  }
+
+  /**
+   * Allocated capacity expressed in frames.
+   * @returns The number of frames the buffer can currently hold without resizing.
+   */
+  get capacityFrames(): number {
+    return this._capacityFrames;
+  }
+
+  /**
+   * Number of buffered frames currently readable.
+   * @returns The number of frames available for reading.
+   */
+  get frameCount(): number {
+    return this._frameCount;
+  }
+
+  /**
+   * Clears the buffer without shrinking allocated capacity.
+   *
+   * @remarks
+   * Resets the read cursor and frame count, but does not deallocate the underlying storage.
+   */
+  clear(): void {
+    this._readFrame = 0;
+    this._frameCount = 0;
+  }
+
+  /**
+   * Ensures the internal storage can hold at least `minCapacityFrames`.
+   *
+   * @param minCapacityFrames Minimum frame capacity required.
+   * @remarks
+   * Grows the buffer if needed, preserving all readable frames in order.
+   */
+  ensureCapacity(minCapacityFrames: number): void {
+    const normalizedMinCapacityFrames = Math.max(
+      0,
+      Math.floor(minCapacityFrames),
+    );
+    if (normalizedMinCapacityFrames <= this._capacityFrames) {
+      return;
+    }
+
+    const nextCapacity = Math.max(
+      normalizedMinCapacityFrames,
+      this._capacityFrames * 2,
+      this._capacityFrames + 1024,
+    );
+
+    const nextBuffer = new Float32Array(nextCapacity * SAMPLES_PER_FRAME);
+
+    for (let frame = 0; frame < this._frameCount; frame += 1) {
+      const sourceFrame = (this._readFrame + frame) % this._capacityFrames;
+      const sourceIndex = sourceFrame * SAMPLES_PER_FRAME;
+      const destIndex = frame * SAMPLES_PER_FRAME;
+      nextBuffer[destIndex] = this._buffer[sourceIndex];
+      nextBuffer[destIndex + 1] = this._buffer[sourceIndex + 1];
+    }
+
+    this._buffer = nextBuffer;
+    this._capacityFrames = nextCapacity;
+    this._readFrame = 0;
+  }
+
+  /**
+   * Appends source frames to the end of the ring.
+   *
+   * @param source Interleaved stereo source samples.
+   * @param sourceFrameOffset Source offset in frames.
+   * @param frameCount Number of frames to append; defaults to all complete remaining frames.
+   * @remarks
+   * Automatically grows the buffer if needed. Only complete frames are appended.
+   */
+  pushSamples(
+    source: Float32Array,
+    sourceFrameOffset = 0,
+    frameCount = 0,
+  ): void {
+    const normalizedSourceFrameOffset = Math.max(
+      0,
+      Math.floor(sourceFrameOffset),
+    );
+    const sourceStartSample = normalizedSourceFrameOffset * SAMPLES_PER_FRAME;
+    const availableFrames = Math.max(
+      0,
+      Math.floor((source.length - sourceStartSample) / SAMPLES_PER_FRAME),
+    );
+    const requestedFrames = frameCount > 0 ? Math.floor(frameCount) : 0;
+    const framesToWrite =
+      requestedFrames > 0
+        ? Math.min(requestedFrames, availableFrames)
+        : availableFrames;
+
+    if (framesToWrite <= 0) {
+      return;
+    }
+
+    this.ensureCapacity(this._frameCount + framesToWrite);
+
+    const writeFrame =
+      (this._readFrame + this._frameCount) % this._capacityFrames;
+
+    for (let frame = 0; frame < framesToWrite; frame += 1) {
+      const sourceIndex = sourceStartSample + frame * SAMPLES_PER_FRAME;
+      const destFrame = (writeFrame + frame) % this._capacityFrames;
+      const destIndex = destFrame * SAMPLES_PER_FRAME;
+      this._buffer[destIndex] = source[sourceIndex];
+      this._buffer[destIndex + 1] = source[sourceIndex + 1];
+    }
+
+    this._frameCount += framesToWrite;
+  }
+
+  /**
+   * Contract alias for `pushSamples`.
+   *
+   * @param source Interleaved stereo source samples.
+   * @param sourceFrameOffset Source offset in frames.
+   * @param frameCount Number of frames to append.
+   */
+  putSamples(
+    source: Float32Array,
+    sourceFrameOffset = 0,
+    frameCount = 0,
+  ): void {
+    this.pushSamples(source, sourceFrameOffset, frameCount);
+  }
+
+  /**
+   * Extracts frames from the ring into `target`.
+   *
+   * @param target Destination array for interleaved stereo samples.
+   * @param sourceFrameOffset Read offset in frames.
+   * @param frameCount Number of frames requested.
+   * @param consume When true, consumed frames are dropped from the front.
+   * @returns Number of frames copied.
+   * @remarks
+   * If `consume` is true, the extracted frames are removed from the buffer.
+   */
+  extract(
+    target: Float32Array,
+    sourceFrameOffset = 0,
+    frameCount = 0,
+    consume = false,
+  ): number {
+    const normalizedSourceFrameOffset = Math.max(
+      0,
+      Math.floor(sourceFrameOffset),
+    );
+    const requestedFrames = frameCount > 0 ? Math.floor(frameCount) : 0;
+    const framesAvailable = Math.max(
+      0,
+      this._frameCount - normalizedSourceFrameOffset,
+    );
+    const framesToRead =
+      requestedFrames > 0
+        ? Math.min(requestedFrames, framesAvailable)
+        : framesAvailable;
+
+    if (framesToRead <= 0) {
+      return 0;
+    }
+
+    for (let frame = 0; frame < framesToRead; frame += 1) {
+      const sourceFrame =
+        (this._readFrame + normalizedSourceFrameOffset + frame) %
+        this._capacityFrames;
+      const sourceIndex = sourceFrame * SAMPLES_PER_FRAME;
+      const targetIndex = frame * SAMPLES_PER_FRAME;
+      target[targetIndex] = this._buffer[sourceIndex];
+      target[targetIndex + 1] = this._buffer[sourceIndex + 1];
+    }
+
+    if (consume) {
+      const framesToDrop = normalizedSourceFrameOffset + framesToRead;
+      this.dropFrames(framesToDrop);
+    }
+
+    return framesToRead;
+  }
+
+  /**
+   * Reads a single sample value by logical sample index.
+   *
+   * @param sampleIndex Logical sample index relative to the readable head.
+   * @returns Sample value, or `0` when the index falls outside readable data.
+   * @remarks
+   * Used for random access to individual samples within the readable region.
+   */
+  readSample(sampleIndex: number): number {
+    const normalizedSampleIndex = Math.max(0, Math.floor(sampleIndex));
+    const frameOffset = Math.floor(normalizedSampleIndex / SAMPLES_PER_FRAME);
+    if (frameOffset >= this._frameCount) {
+      return 0;
+    }
+
+    const channelOffset = normalizedSampleIndex % SAMPLES_PER_FRAME;
+    const sourceFrame = (this._readFrame + frameOffset) % this._capacityFrames;
+    const sourceIndex = sourceFrame * SAMPLES_PER_FRAME + channelOffset;
+    return this._buffer[sourceIndex] ?? 0;
+  }
+
+  /**
+   * Drops frames from the front of the ring.
+   *
+   * @param frameCount Maximum number of frames to remove.
+   * @returns Number of frames removed.
+   * @remarks
+   * Advances the read cursor and reduces the frame count. If all frames are dropped, resets the read cursor.
+   */
+  dropFrames(frameCount: number): number {
+    const normalizedFrameCount = Math.max(0, Math.floor(frameCount));
+    const framesToDrop = Math.max(
+      0,
+      Math.min(normalizedFrameCount, this._frameCount),
+    );
+    if (framesToDrop === 0) {
+      return 0;
+    }
+
+    this._readFrame = (this._readFrame + framesToDrop) % this._capacityFrames;
+    this._frameCount -= framesToDrop;
+
+    if (this._frameCount === 0) {
+      this._readFrame = 0;
+    }
+
+    return framesToDrop;
+  }
+
+  /**
+   * Contract alias for `dropFrames`.
+   *
+   * @param frameCount Number of frames to consume.
+   */
+  receive(frameCount = this._frameCount): void {
+    this.dropFrames(frameCount);
+  }
+}
+
+===== packages/core/src/FifoSampleBuffer.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Olli Parviainen
+ * Copyright (c) Ryan Berdeen
+ * Copyright (c) Jakub Fiala
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * Number of bytes per sample (Float32).
+ */
+const BYTES_PER_SAMPLE = 4;
+
+/**
+ * Number of samples per audio frame (stereo).
+ */
+const SAMPLES_PER_FRAME = 2;
+
+/**
+ * Number of bytes per audio frame.
+ */
+const BYTES_PER_FRAME = BYTES_PER_SAMPLE * SAMPLES_PER_FRAME;
+
+/**
+ * Default maximum number of frames for buffer allocation.
+ */
+const DEFAULT_MAX_FRAMES = 131072;
+
+/**
+ * Resizable interleaved sample buffer for audio processing.
+ *
+ * @remarks
+ * Stores stereo audio samples in a contiguous Float32Array and provides methods for efficient buffer management and sample transfer.
+ * Uses ES2024 ArrayBuffer for zero-allocation growth. Suitable for scenarios where buffer size may need to grow dynamically during audio processing.
+ */
+export default class FifoSampleBuffer {
+  /**
+   * Backing ArrayBuffer for sample storage.
+   * @remarks
+   * Underlying memory for the buffer, which may be resized as needed.
+   */
+  private _buffer: ArrayBuffer;
+
+  /**
+   * Float32Array view of the buffer.
+   * @remarks
+   * Provides direct access to the sample data for reading and writing.
+   */
+  private _vector: Float32Array;
+
+  /**
+   * Current read position (frame index).
+   * @remarks
+   * Indicates the logical start of readable data within the buffer.
+   */
+  private _position: number;
+
+  /**
+   * Number of frames currently stored.
+   * @remarks
+   * Represents the number of complete stereo frames available for reading.
+   */
+  private _frameCount: number;
+
+  /**
+   * Creates a new FifoSampleBuffer.
+   * @param maxFrames Maximum number of frames for buffer allocation.
+   */
+  constructor(maxFrames = DEFAULT_MAX_FRAMES) {
+    this._buffer = new ArrayBuffer(0, {
+      maxByteLength: maxFrames * BYTES_PER_FRAME,
+    });
+    this._vector = new Float32Array(this._buffer);
+    this._position = 0;
+    this._frameCount = 0;
+  }
+
+  /**
+   * Returns the Float32Array view of the buffer.
+   * @returns The Float32Array containing the sample data.
+   */
+  get vector(): Float32Array {
+    return this._vector;
+  }
+
+  /**
+   * Returns the current read position (frame index).
+   * @returns The current frame index for reading.
+   */
+  get position(): number {
+    return this._position;
+  }
+
+  /**
+   * Returns the start sample index for reading.
+   * @returns The sample index corresponding to the start of readable data.
+   */
+  get startIndex(): number {
+    return this._position * 2;
+  }
+
+  /**
+   * Returns the number of frames currently stored.
+   * @returns The number of complete frames available for reading.
+   */
+  get frameCount(): number {
+    return this._frameCount;
+  }
+
+  /**
+   * Returns the end sample index for reading.
+   * @returns The sample index corresponding to the end of readable data.
+   */
+  get endIndex(): number {
+    return (this._position + this._frameCount) * 2;
+  }
+
+  /**
+   * Clears the buffer and resets position and frame count.
+   * @remarks
+   * Fills the buffer with zeros and resets all internal state.
+   */
+  clear(): void {
+    this._vector.fill(0);
+    this._position = 0;
+    this._frameCount = 0;
+  }
+
+  /**
+   * Adds empty frames to the buffer.
+   * @param numFrames Number of frames to add.
+   */
+  put(numFrames: number): void {
+    this._frameCount += numFrames;
+  }
+
+  /**
+   * Adds samples to the buffer from a Float32Array.
+   * @param samples Source samples (interleaved stereo).
+   * @param position Start frame index in source.
+   * @param numFrames Number of frames to copy (default: all available).
+   * @remarks
+   * Automatically grows the buffer if needed. Only complete frames are appended.
+   */
+  putSamples(samples: Float32Array, position = 0, numFrames = 0): void {
+    const sourceOffset = position * 2;
+    if (!(numFrames >= 0) || numFrames === 0) {
+      numFrames = (samples.length - sourceOffset) / 2;
+    }
+    const numSamples = numFrames * 2;
+
+    this.ensureCapacity(numFrames + this._frameCount);
+
+    const destOffset = this.endIndex;
+    this._vector.set(
+      samples.subarray(sourceOffset, sourceOffset + numSamples),
+      destOffset,
+    );
+
+    this._frameCount += numFrames;
+  }
+
+  /**
+   * Adds samples from another FifoSampleBuffer.
+   * @param buffer Source buffer.
+   * @param position Start frame index in source buffer.
+   * @param numFrames Number of frames to copy (default: all available).
+   */
+  putBuffer(buffer: FifoSampleBuffer, position = 0, numFrames = 0): void {
+    if (!(numFrames >= 0) || numFrames === 0) {
+      numFrames = buffer.frameCount - position;
+    }
+    this.putSamples(buffer.vector, buffer.position + position, numFrames);
+  }
+
+  /**
+   * Advances the read position and reduces frame count.
+   * @param numFrames Number of frames to receive (default: all available).
+   * @remarks
+   * Consumed frames are no longer available for reading.
+   */
+  receive(numFrames?: number): void {
+    if (
+      numFrames === undefined ||
+      !(numFrames >= 0) ||
+      numFrames > this._frameCount
+    ) {
+      numFrames = this._frameCount;
+    }
+    this._frameCount -= numFrames;
+    this._position += numFrames;
+  }
+
+  /**
+   * Copies and receives samples into an output array.
+   * @param output Destination Float32Array.
+   * @param numFrames Number of frames to copy and receive.
+   * @remarks
+   * Advances the read position after copying.
+   */
+  receiveSamples(output: Float32Array, numFrames = 0): void {
+    const numSamples = numFrames * 2;
+    const sourceOffset = this.startIndex;
+    output.set(this._vector.subarray(sourceOffset, sourceOffset + numSamples));
+    this.receive(numFrames);
+  }
+
+  /**
+   * Extracts samples into an output array without advancing position.
+   * @param output Destination Float32Array.
+   * @param position Start frame index in buffer.
+   * @param numFrames Number of frames to extract.
+   */
+  extract(output: Float32Array, position = 0, numFrames = 0): void {
+    const sourceOffset = this.startIndex + position * 2;
+    const numSamples = numFrames * 2;
+    output.set(this._vector.subarray(sourceOffset, sourceOffset + numSamples));
+  }
+
+  /**
+   * Ensures the buffer has capacity for at least numFrames.
+   * @param numFrames Minimum number of frames required.
+   * @remarks
+   * Grows the buffer if needed, preserving all readable frames in order.
+   */
+  ensureCapacity(numFrames = 0): void {
+    const minLength = Math.floor(numFrames * SAMPLES_PER_FRAME);
+    if (this._vector.length < minLength) {
+      const newByteLength = minLength * BYTES_PER_SAMPLE;
+      if (newByteLength <= this._buffer.maxByteLength) {
+        this.rewind();
+        this._buffer.resize(newByteLength);
+        this._vector = new Float32Array(this._buffer);
+      } else {
+        const newMaxBytes = newByteLength * 2;
+        const newBuffer = new ArrayBuffer(newByteLength, {
+          maxByteLength: newMaxBytes,
+        });
+        const newVector = new Float32Array(newBuffer);
+        newVector.set(this._vector.subarray(this.startIndex, this.endIndex));
+        this._buffer = newBuffer;
+        this._vector = newVector;
+        this._position = 0;
+      }
+    } else {
+      this.rewind();
+    }
+  }
+
+  /**
+   * Ensures buffer has capacity for additional frames.
+   * @param numFrames Number of additional frames required.
+   */
+  ensureAdditionalCapacity(numFrames = 0): void {
+    this.ensureCapacity(this._frameCount + numFrames);
+  }
+
+  /**
+   * Moves all unread samples to the start of the buffer.
+   * @remarks
+   * Compacts the buffer so that all unread samples are at the beginning, freeing space for new data.
+   */
+  rewind(): void {
+    if (this._position > 0) {
+      this._vector.set(this._vector.subarray(this.startIndex, this.endIndex));
+      this._position = 0;
+    }
+  }
+}
+
+===== packages/core/src/index.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Olli Parviainen
+ * Copyright (c) Ryan Berdeen
+ * Copyright (c) Jakub Fiala
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+export { default as AbstractSamplePipe } from './AbstractSamplePipe.js';
+export { default as CircularSampleBuffer } from './CircularSampleBuffer.js';
+export { default as FifoSampleBuffer } from './FifoSampleBuffer.js';
+export { default as RateTransposer } from './RateTransposer.js';
+export { default as Stretch } from './Stretch.js';
+export { default as SoundTouch } from './SoundTouch.js';
+export type {
+  StretchConstructorOptions,
+  StretchParameters,
+} from './Stretch.js';
+
+import {
+  getActiveInterpolationStrategyId,
+  hasInterpolationStrategy,
+  resolveInterpolationStrategyRuntime,
+  listInterpolationStrategies,
+  normalizeInterpolationStrategyId,
+  registerInterpolationStrategy,
+  resolveInterpolationStrategy,
+  setActiveInterpolationStrategy,
+  unregisterInterpolationStrategy,
+} from './interpolationStrategyRegistry.js';
+
+export {
+  getActiveInterpolationStrategyId,
+  hasInterpolationStrategy,
+  resolveInterpolationStrategyRuntime,
+  listInterpolationStrategies,
+  normalizeInterpolationStrategyId,
+  registerInterpolationStrategy,
+  resolveInterpolationStrategy,
+  setActiveInterpolationStrategy,
+  unregisterInterpolationStrategy,
+};
+
+// Exported types for consumers
+export type {
+  SampleBuffer,
+  SampleBufferFactory,
+  SampleBufferType,
+} from './SampleBuffer.js';
+export type { RateTransposerInterpolationStrategy } from './RateTransposer.js';
+export type {
+  BuiltInInterpolationStrategy,
+  InterpolationStrategyParams,
+  InterpolationStrategyRegistration,
+  ResolvedInterpolationStrategyRuntime,
+  RateTransposerInterpolationStrategyDescriptor,
+  RateTransposerInterpolationStrategyId,
+  RateTransposerInterpolationStrategyOption,
+} from './interpolationStrategyRegistry.js';
+export type { SoundTouchOptions } from './SoundTouch.js';
+export type {
+  StretchFactory,
+  StretchFactoryOptions,
+  StretchPipe,
+} from './StretchPipe.js';
+
+===== packages/core/src/interpolationStrategyRegistry.ts =====
+
+import { lanczosStrategy } from '@soundtouchjs/interpolation-strategy-lanczos';
+
+/** Built-in interpolation strategy ids understood by the core pipeline. */
+export type BuiltInInterpolationStrategy = 'linear' | 'lanczos';
+
+/**
+ * Kernel contract for interpolation plugins.
+ *
+ * @remarks
+ * Kernels receive interleaved stereo input and may read from `state` for
+ * continuity across processing blocks.
+ */
+export interface InterpolationKernel {
+  (
+    src: Float32Array,
+    srcOffset: number,
+    numFrames: number,
+    position: number,
+    channel: 0 | 1,
+    state: unknown,
+  ): number;
+  /** Optional factory for per-instance mutable kernel state. */
+  createState?: () => unknown;
+}
+
+export type InterpolationStrategyParams = Record<string, number | boolean>;
+
+export type RateTransposerInterpolationStrategyId = string;
+
+export interface RateTransposerInterpolationStrategyDescriptor {
+  readonly id: RateTransposerInterpolationStrategyId;
+  readonly params?: Partial<InterpolationStrategyParams>;
+}
+
+export type RateTransposerInterpolationStrategyOption =
+  | RateTransposerInterpolationStrategyId
+  | RateTransposerInterpolationStrategyDescriptor;
+
+export interface InterpolationStrategyRegistration {
+  /** Unique strategy id used by `SoundTouch` and `RateTransposer` options. */
+  readonly id: RateTransposerInterpolationStrategyId;
+  /** Base strategy id used when no custom kernel is provided. */
+  readonly baseStrategy?: BuiltInInterpolationStrategy;
+  /** Optional plugin kernel implementation. */
+  readonly kernel?: InterpolationKernel;
+  /** Default params merged with runtime overrides. */
+  readonly defaultParams?: InterpolationStrategyParams;
+  /** Optional params normalizer/validator. */
+  readonly normalizeParams?: (
+    params: Partial<InterpolationStrategyParams> | undefined,
+    defaults: InterpolationStrategyParams,
+  ) => InterpolationStrategyParams;
+  /** Optional hook used to apply params to kernel state. */
+  readonly applyParams?: (
+    state: unknown,
+    params: InterpolationStrategyParams,
+  ) => void;
+}
+
+export interface ResolvedInterpolationStrategyRuntime {
+  readonly id: RateTransposerInterpolationStrategyId;
+  readonly kernel: InterpolationKernel;
+  readonly params: InterpolationStrategyParams;
+  readonly applyParams?: (
+    state: unknown,
+    params: InterpolationStrategyParams,
+  ) => void;
+}
+
+interface RegisteredInterpolationStrategy {
+  readonly id: RateTransposerInterpolationStrategyId;
+  readonly baseStrategy: BuiltInInterpolationStrategy;
+  readonly builtIn: boolean;
+  readonly kernel?: InterpolationKernel;
+  readonly defaultParams: InterpolationStrategyParams;
+  readonly normalizeParams?: (
+    params: Partial<InterpolationStrategyParams> | undefined,
+    defaults: InterpolationStrategyParams,
+  ) => InterpolationStrategyParams;
+  readonly applyParams?: (
+    state: unknown,
+    params: InterpolationStrategyParams,
+  ) => void;
+}
+
+const strategyRegistry = new Map<
+  RateTransposerInterpolationStrategyId,
+  RegisteredInterpolationStrategy
+>();
+
+let activeStrategyId: RateTransposerInterpolationStrategyId = 'lanczos';
+
+function readStrategySelection(
+  strategy?: RateTransposerInterpolationStrategyOption,
+): RateTransposerInterpolationStrategyDescriptor {
+  if (typeof strategy === 'string') {
+    return { id: strategy };
+  }
+
+  if (strategy !== undefined) {
+    return strategy;
+  }
+
+  return { id: activeStrategyId };
+}
+
+function readStrategyId(
+  strategy?: RateTransposerInterpolationStrategyOption,
+): RateTransposerInterpolationStrategyId {
+  return readStrategySelection(strategy).id;
+}
+
+function requireRegisteredStrategy(
+  strategyId: RateTransposerInterpolationStrategyId,
+): RegisteredInterpolationStrategy {
+  const registered = strategyRegistry.get(strategyId);
+  if (registered !== undefined) {
+    return registered;
+  }
+
+  throw new Error(
+    `Unknown interpolation strategy id "${strategyId}". Register it before use.`,
+  );
+}
+
+export function registerInterpolationStrategy(
+  registration: InterpolationStrategyRegistration,
+): void {
+  const baseStrategy = registration.baseStrategy ?? 'lanczos';
+  strategyRegistry.set(registration.id, {
+    id: registration.id,
+    baseStrategy,
+    builtIn: false,
+    kernel: registration.kernel,
+    defaultParams: { ...(registration.defaultParams ?? {}) },
+    normalizeParams: registration.normalizeParams,
+    applyParams: registration.applyParams,
+  });
+}
+
+function registerBuiltInInterpolationStrategy(
+  registration: InterpolationStrategyRegistration,
+): void {
+  const baseStrategy = registration.baseStrategy ?? 'lanczos';
+  strategyRegistry.set(registration.id, {
+    id: registration.id,
+    baseStrategy,
+    builtIn: true,
+    kernel: registration.kernel,
+    defaultParams: { ...(registration.defaultParams ?? {}) },
+    normalizeParams: registration.normalizeParams,
+    applyParams: registration.applyParams,
+  });
+}
+
+function resolveKernelRegistration(
+  registration: RegisteredInterpolationStrategy,
+  visited: Set<string> = new Set(),
+): RegisteredInterpolationStrategy {
+  if (registration.kernel !== undefined) {
+    return registration;
+  }
+
+  if (visited.has(registration.id)) {
+    throw new Error(
+      `Interpolation strategy resolution cycle detected at "${registration.id}".`,
+    );
+  }
+
+  visited.add(registration.id);
+  const next = requireRegisteredStrategy(registration.baseStrategy);
+  return resolveKernelRegistration(next, visited);
+}
+
+function normalizeParams(
+  registration: RegisteredInterpolationStrategy,
+  params: Partial<InterpolationStrategyParams> | undefined,
+): InterpolationStrategyParams {
+  const defaults = registration.defaultParams;
+  if (registration.normalizeParams !== undefined) {
+    return registration.normalizeParams(params, defaults);
+  }
+
+  const normalized: InterpolationStrategyParams = { ...defaults };
+  if (params !== undefined) {
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined) {
+        normalized[key] = value;
+      }
+    }
+  }
+
+  return normalized;
+}
+
+export function unregisterInterpolationStrategy(
+  strategyId: RateTransposerInterpolationStrategyId,
+): boolean {
+  const existing = strategyRegistry.get(strategyId);
+  if (existing === undefined || existing.builtIn) {
+    return false;
+  }
+
+  const deleted = strategyRegistry.delete(strategyId);
+  if (deleted && activeStrategyId === strategyId) {
+    activeStrategyId = 'lanczos';
+  }
+
+  return deleted;
+}
+
+/** Returns true when a strategy id is currently registered. */
+export function hasInterpolationStrategy(
+  strategyId: RateTransposerInterpolationStrategyId,
+): boolean {
+  return strategyRegistry.has(strategyId);
+}
+
+/** Returns all registered strategy ids sorted lexicographically. */
+export function listInterpolationStrategies(): readonly RateTransposerInterpolationStrategyId[] {
+  return Array.from(strategyRegistry.keys()).sort();
+}
+
+/** Returns the process-wide active strategy id used as implicit default. */
+export function getActiveInterpolationStrategyId(): RateTransposerInterpolationStrategyId {
+  return activeStrategyId;
+}
+
+/** Sets the process-wide active strategy id. */
+export function setActiveInterpolationStrategy(
+  strategy: RateTransposerInterpolationStrategyOption,
+): void {
+  const strategyId = readStrategyId(strategy);
+  requireRegisteredStrategy(strategyId);
+  activeStrategyId = strategyId;
+}
+
+/**
+ * Resolves a user-provided option to a validated strategy id.
+ *
+ * @throws Error when the strategy id is unknown.
+ */
+export function normalizeInterpolationStrategyId(
+  strategy?: RateTransposerInterpolationStrategyOption,
+): RateTransposerInterpolationStrategyId {
+  const strategyId = readStrategyId(strategy);
+  requireRegisteredStrategy(strategyId);
+  return strategyId;
+}
+
+/**
+ * Resolves a strategy to either a built-in base id or a plugin kernel.
+ *
+ * @throws Error when the strategy id is unknown.
+ */
+export function resolveInterpolationStrategy(
+  strategy?: RateTransposerInterpolationStrategyOption,
+): BuiltInInterpolationStrategy | InterpolationKernel {
+  const strategyId = readStrategyId(strategy);
+  const registered = requireRegisteredStrategy(strategyId);
+  if ('kernel' in registered && registered.kernel) {
+    return registered.kernel;
+  }
+  return registered.baseStrategy;
+}
+
+/**
+ * Resolves runtime strategy state (kernel + normalized params + applier hook).
+ */
+export function resolveInterpolationStrategyRuntime(
+  strategy?: RateTransposerInterpolationStrategyOption,
+): ResolvedInterpolationStrategyRuntime {
+  const selection = readStrategySelection(strategy);
+  const registered = requireRegisteredStrategy(selection.id);
+  const kernelRegistration = resolveKernelRegistration(registered);
+  const kernel = kernelRegistration.kernel;
+  if (kernel === undefined) {
+    throw new Error(
+      `Interpolation strategy "${selection.id}" did not resolve to a kernel.`,
+    );
+  }
+
+  const params = normalizeParams(registered, selection.params);
+
+  return {
+    id: registered.id,
+    kernel,
+    params,
+    applyParams: registered.applyParams ?? kernelRegistration.applyParams,
+  };
+}
+
+registerBuiltInInterpolationStrategy({
+  ...lanczosStrategy,
+  baseStrategy: 'lanczos',
+});
+
+===== packages/core/src/RateTransposer.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Olli Parviainen
+ * Copyright (c) Ryan Berdeen
+ * Copyright (c) Jakub Fiala
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import AbstractSamplePipe from './AbstractSamplePipe.js';
+import CircularSampleBuffer from './CircularSampleBuffer.js';
+import {
+  createCircularSampleBufferAdapter,
+  type SampleBufferAdapter,
+  type SampleBufferAdapterFactory,
+} from './SampleBufferAdapter.js';
+import {
+  resolveInterpolationStrategyRuntime,
+  type InterpolationStrategyParams,
+  type RateTransposerInterpolationStrategyId,
+  type RateTransposerInterpolationStrategyOption,
+  type InterpolationKernel,
+} from './interpolationStrategyRegistry.js';
+import type { SampleBuffer } from './SampleBuffer.js';
+
+export type RateTransposerInterpolationStrategy =
+  RateTransposerInterpolationStrategyOption;
+
+export interface RateTransposerConstructorOptions {
+  /** Whether to allocate internal buffers. */
+  createBuffers?: boolean;
+  /** Factory for creating adapters that normalize input reads. */
+  sampleBufferAdapterFactory?: SampleBufferAdapterFactory;
+  /** Factory for creating chain input/output buffers. */
+  sampleBufferFactory?: () => SampleBuffer;
+  /** Interpolation strategy used for resampling. */
+  interpolationStrategy?: RateTransposerInterpolationStrategy;
+}
+
+/**
+ * Sample rate transposer for pitch and tempo manipulation.
+ *
+ * @remarks
+ * Used internally by SoundTouch for rate-based processing. Applies interpolation strategies to resample audio at different rates, supporting real-time pitch and tempo changes.
+ */
+export default class RateTransposer extends AbstractSamplePipe<
+  SampleBuffer,
+  SampleBuffer
+> {
+  /**
+   * Current rate factor for transposition.
+   */
+  private _rate: number;
+
+  /**
+   * Source position (in frames) for the next output sample, relative to the
+   * current processing block where 0 is the first frame and -1 is prevSample.
+   */
+  private fractionalPosition: number;
+
+  /**
+   * Previous left channel sample for interpolation.
+   */
+  private previousLeftSample: number;
+
+  /**
+   * Previous right channel sample for interpolation.
+   */
+  private previousRightSample: number;
+
+  /** Scratch space used for extracted input samples. */
+  private inputScratch: Float32Array;
+
+  /** Scratch space used for generated output samples. */
+  private outputScratch: Float32Array;
+
+  /** Factory used when cloning or initializing adapter strategy. */
+  private readonly sampleBufferAdapterFactory: SampleBufferAdapterFactory;
+
+  /** Factory used to construct input/output chain buffers. */
+  private readonly sampleBufferFactory: () => SampleBuffer;
+
+  /** Adapter that normalizes reads from the bound input buffer. */
+  private readonly inputAdapter: SampleBufferAdapter;
+
+  /** Selected interpolation strategy for transposition. */
+  private interpolationStrategy: RateTransposerInterpolationStrategyId;
+
+  /** Resolved kernel used by this transposer instance. */
+  private resolvedInterpolationKernel: InterpolationKernel;
+
+  /** Optional per-instance state for plugin kernels. */
+  private kernelState: unknown;
+
+  /** Normalized params for the selected interpolation strategy. */
+  private interpolationStrategyParams: InterpolationStrategyParams;
+
+  /** Optional params application hook from the strategy registration. */
+  private applyKernelParams:
+    | ((state: unknown, params: InterpolationStrategyParams) => void)
+    | undefined;
+
+
+  /**
+   * Creates a RateTransposer instance.
+   * @param options Constructor options.
+   * @remarks
+   * Accepts factories for buffer and adapter creation, and allows specifying the interpolation strategy.
+   */
+  constructor({
+    createBuffers = false,
+    sampleBufferAdapterFactory = createCircularSampleBufferAdapter,
+    sampleBufferFactory = () => new CircularSampleBuffer(),
+    interpolationStrategy,
+  }: RateTransposerConstructorOptions = {}) {
+    super({
+      createBuffers,
+      inputBufferFactory: sampleBufferFactory,
+      outputBufferFactory: sampleBufferFactory,
+    });
+    this.fractionalPosition = -1;
+    this.previousLeftSample = 0;
+    this.previousRightSample = 0;
+    this._rate = 1;
+    this.inputScratch = new Float32Array(0);
+    this.outputScratch = new Float32Array(0);
+    this.sampleBufferAdapterFactory = sampleBufferAdapterFactory;
+    this.sampleBufferFactory = sampleBufferFactory;
+    this.inputAdapter = sampleBufferAdapterFactory();
+    this.interpolationStrategy = 'lanczos';
+    this.resolvedInterpolationKernel = () => 0;
+    this.kernelState = undefined;
+    this.interpolationStrategyParams = {};
+    this.applyKernelParams = undefined;
+    this.setInterpolationStrategy(interpolationStrategy ?? 'lanczos');
+  }
+
+  /**
+   * Sets the rate factor for transposition.
+   * @param rate Rate factor.
+   */
+  set rate(rate: number) {
+    this._rate = rate;
+  }
+
+  /**
+   * Active interpolation strategy.
+   * @returns The current interpolation strategy identifier.
+   */
+  get strategy(): RateTransposerInterpolationStrategyId {
+    return this.interpolationStrategy;
+  }
+
+  /**
+   * Active interpolation strategy params.
+   * @returns The current interpolation strategy parameters.
+   */
+  get strategyParams(): Readonly<InterpolationStrategyParams> {
+    return { ...this.interpolationStrategyParams };
+  }
+
+  /**
+   * Switches interpolation strategy at runtime.
+   * @param strategy The new interpolation strategy to use.
+   */
+  setInterpolationStrategy(
+    strategy: RateTransposerInterpolationStrategy,
+  ): void {
+    const resolved = resolveInterpolationStrategyRuntime(strategy);
+    this.interpolationStrategy = resolved.id;
+    this.resolvedInterpolationKernel = resolved.kernel;
+    this.interpolationStrategyParams = { ...resolved.params };
+    this.applyKernelParams = resolved.applyParams;
+
+    if (
+      'createState' in this.resolvedInterpolationKernel &&
+      typeof this.resolvedInterpolationKernel.createState === 'function'
+    ) {
+      this.kernelState = this.resolvedInterpolationKernel.createState();
+    } else {
+      this.kernelState = undefined;
+    }
+
+    if (this.applyKernelParams !== undefined) {
+      this.applyKernelParams(
+        this.kernelState,
+        this.interpolationStrategyParams,
+      );
+    }
+
+    this.reset();
+  }
+
+  /**
+   * Applies a partial params update to the current interpolation strategy.
+   * @param params Partial set of parameters to update.
+   */
+  setInterpolationStrategyParams(
+    params: Partial<InterpolationStrategyParams>,
+  ): void {
+    const nextParams: InterpolationStrategyParams = {
+      ...this.interpolationStrategyParams,
+    };
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined) {
+        nextParams[key] = value;
+      }
+    }
+    this.interpolationStrategyParams = nextParams;
+
+    if (this.applyKernelParams !== undefined) {
+      this.applyKernelParams(
+        this.kernelState,
+        this.interpolationStrategyParams,
+      );
+    }
+  }
+
+  /**
+   * Resets internal state for interpolation.
+   * @remarks
+   * Clears previous sample values and resets the fractional position for output generation.
+   */
+  private reset(): void {
+    this.fractionalPosition = -1;
+    this.previousLeftSample = 0;
+    this.previousRightSample = 0;
+  }
+
+  /**
+   * Clears buffers and resets internal state.
+   * @remarks
+   * Calls clear on all internal buffers and resets interpolation state.
+   */
+  override clear(): void {
+    super.clear();
+    this.inputAdapter.clear();
+    this.reset();
+  }
+
+  /**
+   * Creates a clone of this RateTransposer with the same rate.
+   * @returns Cloned RateTransposer instance.
+   */
+  clone(): RateTransposer {
+    const result = new RateTransposer({
+      createBuffers: false,
+      sampleBufferAdapterFactory: this.sampleBufferAdapterFactory,
+      sampleBufferFactory: this.sampleBufferFactory,
+      interpolationStrategy: {
+        id: this.interpolationStrategy,
+        params: this.interpolationStrategyParams,
+      },
+    });
+    result.rate = this._rate;
+    return result;
+  }
+
+  /**
+   * Processes input buffer and writes transposed samples to output buffer.
+   * @remarks
+   * Reads frames from the input buffer, applies rate transposition, and writes to the output buffer.
+   */
+  process(): void {
+    if (this._inputBuffer === null || this._outputBuffer === null) {
+      return;
+    }
+
+    this.inputAdapter.syncFromInputBuffer(this._inputBuffer);
+    const numFrames = this.inputAdapter.frameCount;
+    if (numFrames === 0) {
+      return;
+    }
+
+    const numFramesOutput = this.transpose(numFrames);
+    this.inputAdapter.receive(numFrames);
+
+    if (numFramesOutput > 0) {
+      this._outputBuffer!.putSamples(this.outputScratch, 0, numFramesOutput);
+    }
+  }
+
+  /**
+   * Ensures temporary scratch arrays are large enough for the current frame request and estimated output size.
+   *
+   * @param numInputFrames Number of input frames that will be processed.
+   * @remarks
+   * Allocates or resizes scratch arrays as needed for efficient processing.
+   */
+  private ensureScratchCapacity(numInputFrames: number): void {
+    const inputSamples = numInputFrames * 2;
+    if (this.inputScratch.length < inputSamples) {
+      this.inputScratch = new Float32Array(inputSamples);
+    }
+
+    const estimatedOutputFrames = Math.ceil(numInputFrames / this._rate) + 2;
+    const outputSamples = Math.max(0, estimatedOutputFrames) * 2;
+    if (this.outputScratch.length < outputSamples) {
+      this.outputScratch = new Float32Array(outputSamples);
+    }
+  }
+
+  /**
+   * Transposes input samples by the current rate.
+   * @param numFrames Number of input frames to transpose.
+   * @returns Number of output frames written.
+   * @remarks
+   * Applies the selected interpolation kernel to generate output samples at the new rate.
+   */
+  transpose(numFrames = 0): number {
+    if (this._inputBuffer !== null) {
+      this.inputAdapter.syncFromInputBuffer(this._inputBuffer);
+      if (numFrames === 0) {
+        numFrames = this.inputAdapter.frameCount;
+      }
+    }
+
+    if (numFrames === 0) {
+      return 0;
+    }
+
+    this.ensureScratchCapacity(numFrames);
+
+    const src = this.inputScratch;
+    const extractedFrames = this.inputAdapter.extract(src, 0, numFrames);
+    if (extractedFrames === 0) {
+      return 0;
+    }
+    numFrames = extractedFrames;
+
+    return this.transposePluginKernel(numFrames);
+  }
+
+  /**
+   * Handles transposition using a plugin kernel.
+   * @remarks
+   * Invokes the selected interpolation kernel for each output sample.
+   */
+  private transposePluginKernel(numFrames: number): number {
+    const src = this.inputScratch;
+    const dest = this.outputScratch;
+    const srcOffset = 0;
+    const destOffset = 0;
+    const kernel = this.resolvedInterpolationKernel;
+    const state = this.kernelState;
+    const stateRecord = this.getKernelStateRecord(state);
+
+    if (stateRecord !== undefined) {
+      stateRecord.prevSampleL = this.previousLeftSample;
+      stateRecord.prevSampleR = this.previousRightSample;
+    }
+
+    let i = 0;
+    let position = this.fractionalPosition;
+    const maxPosition = numFrames - 1;
+
+    while (position <= maxPosition) {
+      dest[destOffset + 2 * i] = kernel(
+        src,
+        srcOffset,
+        numFrames,
+        position,
+        0,
+        state,
+      );
+      dest[destOffset + 2 * i + 1] = kernel(
+        src,
+        srcOffset,
+        numFrames,
+        position,
+        1,
+        state,
+      );
+      i = i + 1;
+      position += this._rate;
+    }
+
+    this.fractionalPosition = position - numFrames;
+
+    this.previousLeftSample = src[srcOffset + 2 * numFrames - 2];
+    this.previousRightSample = src[srcOffset + 2 * numFrames - 1];
+
+    if (stateRecord !== undefined) {
+      stateRecord.prevSampleL = this.previousLeftSample;
+      stateRecord.prevSampleR = this.previousRightSample;
+    }
+
+    return i;
+  }
+
+  /**
+   * Returns the kernel state record if available.
+   * @param state The kernel state object.
+   * @returns The state record with previous sample values, or undefined if not present.
+   */
+  private getKernelStateRecord(
+    state: unknown,
+  ): { prevSampleL: number; prevSampleR: number } | undefined {
+    if (typeof state !== 'object' || state === null) {
+      return undefined;
+    }
+
+    const record = state as Record<string, unknown>;
+    const prevSampleL = record['prevSampleL'];
+    const prevSampleR = record['prevSampleR'];
+    if (typeof prevSampleL === 'number' && typeof prevSampleR === 'number') {
+      return record as { prevSampleL: number; prevSampleR: number };
+    }
+
+    return undefined;
+  }
+}
+
+===== packages/core/src/SampleBuffer.ts =====
+
+/**
+ * Common contract implemented by all interleaved stereo sample buffers.
+ *
+ * @remarks
+ * Defines the interface for stereo sample buffers, where each frame consists of two contiguous float values (left, right).
+ * Implementations must provide methods for appending, extracting, and consuming frames.
+ */
+export interface SampleBuffer {
+  /** Number of currently readable frames in the buffer. */
+  readonly frameCount: number;
+
+  /** Removes all buffered frames and resets internal read/write state. */
+  clear(): void;
+
+  /**
+   * Appends frames to the end of the buffer.
+   *
+   * @param samples Interleaved stereo source samples.
+   * @param position Source offset in frames.
+   * @param numFrames Number of frames to append. If omitted, appends all
+   * remaining complete frames from `position`.
+   */
+  putSamples(
+    samples: Float32Array,
+    position?: number,
+    numFrames?: number,
+  ): void;
+
+  /**
+   * Copies frames out of the buffer into `output` without necessarily consuming
+   * them.
+   *
+   * @param output Target array that receives interleaved stereo samples.
+   * @param position Read offset in frames.
+   * @param numFrames Number of frames to copy. If omitted, copies all available
+   * frames from `position`.
+   */
+  extract(output: Float32Array, position?: number, numFrames?: number): void;
+
+  /**
+   * Consumes frames from the start of the buffer.
+   *
+   * @param numFrames Number of frames to drop. If omitted, consumes all frames.
+   */
+  receive(numFrames?: number): void;
+}
+
+/**
+ * Selects the internal buffering strategy used by SoundTouch processing stages.
+ *
+ * @remarks
+ * Determines which buffer implementation is used for internal audio processing chains.
+ */
+export type SampleBufferType = 'circular' | 'fifo';
+
+/**
+ * Factory used to construct sample buffers for processing chains.
+ *
+ * @remarks
+ * Returns a new instance of a class implementing the SampleBuffer interface.
+ */
+export type SampleBufferFactory = () => SampleBuffer;
+
+===== packages/core/src/SampleBufferAdapter.ts =====
+
+import CircularSampleBuffer from './CircularSampleBuffer.js';
+import FifoSampleBuffer from './FifoSampleBuffer.js';
+import type { SampleBuffer } from './SampleBuffer.js';
+
+/**
+ * Read/consume adapter used by processors that need consistent extraction
+ * semantics regardless of concrete input buffer implementation.
+ */
+export interface SampleBufferAdapter {
+  /** Number of frames currently available through the adapter view. */
+  readonly frameCount: number;
+
+  /** Clears all adapter-local state and temporary storage. */
+  clear(): void;
+
+  /**
+   * Synchronizes adapter state from the latest input buffer contents.
+   *
+   * @param inputBuffer Source buffer for adapter reads.
+   */
+  syncFromInputBuffer(inputBuffer: SampleBuffer): void;
+
+  /**
+   * Copies frames from adapter storage into `target`.
+   *
+   * @param target Target interleaved stereo array.
+   * @param sourceFrameOffset Source offset in frames.
+   * @param frameCount Maximum number of frames to copy.
+   * @returns Number of frames copied.
+   */
+  extract(
+    target: Float32Array,
+    sourceFrameOffset: number,
+    frameCount: number,
+  ): number;
+
+  /**
+   * Consumes frames previously exposed through the adapter.
+   *
+   * @param frameCount Number of frames to consume.
+   */
+  receive(frameCount: number): void;
+}
+
+/** Factory for creating adapter instances. */
+export type SampleBufferAdapterFactory = () => SampleBufferAdapter;
+
+class FifoSampleBufferAdapter implements SampleBufferAdapter {
+  private inputBuffer: SampleBuffer | null;
+
+  constructor() {
+    this.inputBuffer = null;
+  }
+
+  get frameCount(): number {
+    return this.inputBuffer?.frameCount ?? 0;
+  }
+
+  clear(): void {
+    this.inputBuffer = null;
+  }
+
+  syncFromInputBuffer(inputBuffer: SampleBuffer): void {
+    this.inputBuffer = inputBuffer;
+  }
+
+  extract(
+    target: Float32Array,
+    sourceFrameOffset: number,
+    frameCount: number,
+  ): number {
+    const buffer = this.inputBuffer;
+    if (buffer === null) {
+      return 0;
+    }
+
+    const availableFrames = Math.max(0, buffer.frameCount - sourceFrameOffset);
+    const framesToExtract = Math.max(0, Math.min(frameCount, availableFrames));
+    if (framesToExtract === 0) {
+      return 0;
+    }
+
+    buffer.extract(target, sourceFrameOffset, framesToExtract);
+    return framesToExtract;
+  }
+
+  receive(frameCount: number): void {
+    this.inputBuffer?.receive(frameCount);
+  }
+}
+
+class CircularSampleBufferAdapter implements SampleBufferAdapter {
+  private readonly circularBuffer: CircularSampleBuffer;
+  private scratch: Float32Array;
+
+  constructor() {
+    this.circularBuffer = new CircularSampleBuffer();
+    this.scratch = new Float32Array(0);
+  }
+
+  get frameCount(): number {
+    return this.circularBuffer.frameCount;
+  }
+
+  clear(): void {
+    this.circularBuffer.clear();
+  }
+
+  syncFromInputBuffer(inputBuffer: SampleBuffer): void {
+    if (inputBuffer instanceof FifoSampleBuffer) {
+      const frames = inputBuffer.frameCount;
+      if (frames === 0) {
+        return;
+      }
+
+      this.circularBuffer.pushSamples(
+        inputBuffer.vector,
+        inputBuffer.position,
+        frames,
+      );
+      inputBuffer.receive(frames);
+      return;
+    }
+
+    const frames = inputBuffer.frameCount;
+    if (frames === 0) {
+      return;
+    }
+
+    const sampleCount = frames * 2;
+    if (this.scratch.length < sampleCount) {
+      this.scratch = new Float32Array(sampleCount);
+    }
+
+    inputBuffer.extract(this.scratch, 0, frames);
+    this.circularBuffer.pushSamples(this.scratch, 0, frames);
+    inputBuffer.receive(frames);
+  }
+
+  extract(
+    target: Float32Array,
+    sourceFrameOffset: number,
+    frameCount: number,
+  ): number {
+    return this.circularBuffer.extract(
+      target,
+      sourceFrameOffset,
+      frameCount,
+      false,
+    );
+  }
+
+  receive(frameCount: number): void {
+    this.circularBuffer.dropFrames(frameCount);
+  }
+}
+
+/** Creates an adapter that reads directly from any `SampleBuffer` contract. */
+export const createFifoSampleBufferAdapter: SampleBufferAdapterFactory = () =>
+  new FifoSampleBufferAdapter();
+
+/**
+ * Creates an adapter that stages source frames in a circular buffer for
+ * efficient repeated reads.
+ */
+export const createCircularSampleBufferAdapter: SampleBufferAdapterFactory =
+  () => new CircularSampleBufferAdapter();
+
+===== packages/core/src/SoundTouch.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Olli Parviainen
+ * Copyright (c) Ryan Berdeen
+ * Copyright (c) Jakub Fiala
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import RateTransposer from './RateTransposer.js';
+import type { RateTransposerInterpolationStrategy } from './RateTransposer.js';
+import type {
+  InterpolationStrategyParams,
+  RateTransposerInterpolationStrategyId,
+} from './interpolationStrategyRegistry.js';
+import {
+  createCircularStretchInputBufferAdapter,
+  createFifoStretchInputBufferAdapter,
+  default as Stretch,
+} from './Stretch.js';
+import type { StretchParameters } from './Stretch.js';
+import type { StretchFactory, StretchPipe } from './StretchPipe.js';
+import CircularSampleBuffer from './CircularSampleBuffer.js';
+import FifoSampleBuffer from './FifoSampleBuffer.js';
+import {
+  createCircularSampleBufferAdapter,
+  createFifoSampleBufferAdapter,
+} from './SampleBufferAdapter.js';
+import type {
+  SampleBuffer,
+  SampleBufferFactory,
+  SampleBufferType,
+} from './SampleBuffer.js';
+import isFloatDifferent from './testFloatEqual.js';
+
+/**
+ * Configuration options for constructing a `SoundTouch` processor.
+ *
+ * @remarks
+ * Allows customization of sample rate, buffer strategy, and interpolation strategy for the SoundTouch engine.
+ */
+export interface SoundTouchOptions {
+  /** Processing sample rate in Hz.
+   *
+   * @defaultValue 44100
+   */
+  sampleRate?: number;
+
+  /**
+   * Internal sample buffer strategy.
+   *
+   * @defaultValue 'circular'
+   */
+  sampleBufferType?: SampleBufferType;
+
+  /**
+   * Custom factory for creating all chain buffers.
+   *
+   * @remarks
+   * When provided, this takes precedence over `sampleBufferType` for buffer
+   * instantiation.
+   */
+  sampleBufferFactory?: SampleBufferFactory;
+
+  /**
+   * Interpolation strategy used by the rate transposer stage.
+   *
+   * @defaultValue 'linear'
+   */
+  interpolationStrategy?: RateTransposerInterpolationStrategy;
+
+  /**
+   * Optional factory for creating a custom time-stretch stage.
+   *
+   * @remarks
+   * When provided, `SoundTouch` calls this function instead of constructing
+   * the default WSOLA `Stretch` instance. Use this to substitute a phase
+   * vocoder or any other `StretchPipe`-compatible implementation.
+   *
+   * @example
+   * import { createPhaseVocoderFactory } from '@soundtouchjs/stretch-phase-vocoder';
+   * const st = new SoundTouch({ stretchFactory: createPhaseVocoderFactory() });
+   */
+  stretchFactory?: StretchFactory;
+}
+
+/**
+ * Main processing engine for pitch shifting and time-stretching.
+ *
+ * @remarks
+ * Chains a `RateTransposer` and `Stretch` stage to deliver real-time pitch manipulation
+ * without affecting playback tempo. Set `pitch`, `pitchOctaves`, or `pitchSemitones` to
+ * control the output. The internal `_rate` and `_tempo` pipeline values are derived
+ * automatically from `virtualPitch`.
+ */
+export default class SoundTouch {
+  transposer: RateTransposer;
+  stretch: StretchPipe;
+
+  private _sampleRate: number;
+
+  private _sampleBufferType: SampleBufferType;
+  private _sampleBufferFactory: SampleBufferFactory;
+  private _interpolationStrategy: RateTransposerInterpolationStrategyId;
+
+  private _inputBuffer: SampleBuffer;
+  private _intermediateBuffer: SampleBuffer;
+  private _outputBuffer: SampleBuffer;
+
+  private _rate: number;
+  private _tempo: number;
+
+  /** Current pitch multiplier. Updated by the `pitch`, `pitchOctaves`, and `pitchSemitones` setters. */
+  virtualPitch: number;
+
+  /**
+   * Creates a new SoundTouch processor instance.
+   * @param options Construction options for sample rate, buffer strategy, and factories.
+   */
+  constructor(options: SoundTouchOptions = {}) {
+    this._sampleBufferType = options.sampleBufferType ?? 'circular';
+    this._sampleBufferFactory =
+      options.sampleBufferFactory ??
+      (this._sampleBufferType === 'fifo'
+        ? () => new FifoSampleBuffer()
+        : () => new CircularSampleBuffer());
+    this.transposer = new RateTransposer({
+      createBuffers: false,
+      sampleBufferAdapterFactory:
+        this._sampleBufferType === 'circular'
+          ? createCircularSampleBufferAdapter
+          : createFifoSampleBufferAdapter,
+      sampleBufferFactory: this._sampleBufferFactory,
+      interpolationStrategy: options.interpolationStrategy,
+    });
+    this._interpolationStrategy = this.transposer.strategy;
+    this._sampleRate = options.sampleRate ?? 44100;
+    if (options.stretchFactory) {
+      this.stretch = options.stretchFactory(this._sampleRate, {
+        sampleBufferFactory: this._sampleBufferFactory,
+        sampleBufferType: this._sampleBufferType,
+      });
+    } else {
+      this.stretch = new Stretch({
+        sampleRate: this._sampleRate,
+        createBuffers: false,
+        inputBufferAdapterFactory:
+          this._sampleBufferType === 'circular'
+            ? createCircularStretchInputBufferAdapter
+            : createFifoStretchInputBufferAdapter,
+        sampleBufferFactory: this._sampleBufferFactory,
+      });
+    }
+    this.stretch.setParameters(this._sampleRate, 0, 0, 0);
+
+    this._inputBuffer = this._sampleBufferFactory();
+    this._intermediateBuffer = this._sampleBufferFactory();
+    this._outputBuffer = this._sampleBufferFactory();
+
+    this._rate = 0;
+    this._tempo = 0;
+    this.virtualPitch = 1.0;
+
+    this.calculateEffectiveRateAndTempo();
+  }
+
+  /**
+   * Clears both processing stages and their internal buffers.
+   * @remarks
+   * Resets the state of the transposer and stretch stages, including all internal buffers.
+   */
+  clear(): void {
+    this.transposer.clear();
+    this.stretch.clear();
+  }
+
+  /**
+   * Creates an independent copy with equivalent runtime configuration.
+   */
+  clone(): SoundTouch {
+    const result = new SoundTouch({
+      sampleRate: this._sampleRate,
+      sampleBufferType: this._sampleBufferType,
+      sampleBufferFactory: this._sampleBufferFactory,
+      interpolationStrategy: {
+        id: this._interpolationStrategy,
+        params: this.transposer.strategyParams,
+      },
+    });
+    result.pitch = this.virtualPitch;
+    return result;
+  }
+
+  /**
+   * Active interpolation strategy id used by the transposer stage.
+   * @returns The current interpolation strategy identifier.
+   */
+  get interpolationStrategy(): RateTransposerInterpolationStrategyId {
+    return this._interpolationStrategy;
+  }
+
+  /**
+   * Active interpolation strategy params used by the transposer stage.
+   * @returns The current interpolation strategy parameters.
+   */
+  get interpolationStrategyParams(): Readonly<InterpolationStrategyParams> {
+    return this.transposer.strategyParams;
+  }
+
+  /**
+   * Switches interpolation strategy at runtime.
+   * @param strategy The new interpolation strategy to use.
+   */
+  setInterpolationStrategy(
+    strategy: RateTransposerInterpolationStrategy,
+  ): void {
+    this.transposer.setInterpolationStrategy(strategy);
+    this._interpolationStrategy = this.transposer.strategy;
+  }
+
+  /**
+   * Applies a partial runtime params update to the current strategy.
+   * @param params Partial set of parameters to update.
+   */
+  setInterpolationStrategyParams(
+    params: Partial<InterpolationStrategyParams>,
+  ): void {
+    this.transposer.setInterpolationStrategyParams(params);
+  }
+
+  /**
+   * Applies a partial set of WSOLA timing parameters to the stretch stage.
+   *
+   * @remarks
+   * Delegates directly to {@link Stretch.setStretchParameters}. Only the provided
+   * fields are updated; omitted fields remain unchanged. Pass `sequenceMs: 0` or
+   * `seekWindowMs: 0` to switch that dimension back to auto-calculation.
+   *
+   * @param params Partial set of WSOLA timing parameters to apply.
+   *
+   * @example
+   * st.setStretchParameters({ overlapMs: 12, quickSeek: false });
+   */
+  setStretchParameters(params: StretchParameters): void {
+    this.stretch.setStretchParameters(params);
+  }
+
+  /**
+   * Sets the pitch multiplier and recomputes the derived pipeline rate and tempo.
+   *
+   * @remarks
+   * Internally sets `_rate = pitch` and `_tempo = 1 / pitch`, rewiring the
+   * Transposer→Stretch stage order when pitch > 1.
+   */
+  set pitch(pitch: number) {
+    this.virtualPitch = pitch;
+    this.calculateEffectiveRateAndTempo();
+  }
+
+  /**
+   * Sets pitch by octave offset.
+   */
+  set pitchOctaves(pitchOctaves: number) {
+    this.pitch = Math.exp(0.69314718056 * pitchOctaves);
+    this.calculateEffectiveRateAndTempo();
+  }
+
+  /**
+   * Sets pitch by semitone offset.
+   */
+  set pitchSemitones(pitchSemitones: number) {
+    this.pitchOctaves = pitchSemitones / 12.0;
+  }
+
+  /**
+   * Input buffer for upstream interleaved stereo frames.
+   * @returns The input buffer for writing audio frames.
+   */
+  get inputBuffer(): SampleBuffer {
+    return this._inputBuffer;
+  }
+
+  /**
+   * Output buffer that downstream consumers read from.
+   * @returns The output buffer for reading processed audio frames.
+   */
+  get outputBuffer(): SampleBuffer {
+    return this._outputBuffer;
+  }
+
+  /**
+   * Recomputes the effective pipeline rate/tempo from `virtualPitch` and rewires stage order when needed.
+   *
+   * @remarks
+   * `_rate` is set to `virtualPitch`; `_tempo` to `1 / virtualPitch`. When `_rate > 1` the
+   * Stretch stage feeds the Transposer; otherwise the order is reversed.
+   */
+  calculateEffectiveRateAndTempo(): void {
+    const previousTempo = this._tempo;
+    const previousRate = this._rate;
+
+    this._tempo = 1.0 / this.virtualPitch;
+    this._rate = this.virtualPitch;
+
+    if (isFloatDifferent(this._tempo, previousTempo)) {
+      this.stretch.tempo = this._tempo;
+    }
+    if (isFloatDifferent(this._rate, previousRate)) {
+      this.transposer.rate = this._rate;
+    }
+
+    if (this._rate > 1.0) {
+      if (this._outputBuffer !== this.transposer.outputBuffer) {
+        this.stretch.inputBuffer = this._inputBuffer;
+        this.stretch.outputBuffer = this._intermediateBuffer;
+
+        this.transposer.inputBuffer = this._intermediateBuffer;
+        this.transposer.outputBuffer = this._outputBuffer;
+      }
+    } else {
+      if (this._outputBuffer !== this.stretch.outputBuffer) {
+        this.transposer.inputBuffer = this._inputBuffer;
+        this.transposer.outputBuffer = this._intermediateBuffer;
+
+        this.stretch.inputBuffer = this._intermediateBuffer;
+        this.stretch.outputBuffer = this._outputBuffer;
+      }
+    }
+  }
+
+  /**
+   * Runs one processing step through the currently selected stage order.
+   * @remarks
+   * Processes available frames through the pipeline, updating output buffers.
+   */
+  process(): void {
+    if (this._rate > 1.0) {
+      this.stretch.process();
+      this.transposer.process();
+    } else {
+      this.transposer.process();
+      this.stretch.process();
+    }
+  }
+}
+
+===== packages/core/src/Stretch.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Olli Parviainen
+ * Copyright (c) Ryan Berdeen
+ * Copyright (c) Jakub Fiala
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import AbstractSamplePipe from './AbstractSamplePipe.js';
+import CircularSampleBuffer from './CircularSampleBuffer.js';
+import FifoSampleBuffer from './FifoSampleBuffer.js';
+import type { SampleBuffer } from './SampleBuffer.js';
+import type { StretchPipe } from './StretchPipe.js';
+
+/**
+ * Read adapter used by `Stretch` so input access is decoupled from concrete
+ * buffer implementations.
+ */
+interface StretchReadBufferAdapter {
+  /** Number of readable frames currently exposed by the adapter. */
+  readonly frameCount: number;
+  /** Sample-index origin used by callers that operate on absolute offsets. */
+  readonly startIndex: number;
+
+  /**
+   * Binds the adapter to a new source buffer.
+   * @param buffer Source buffer to read from.
+   */
+  setBuffer(buffer: SampleBuffer): void;
+
+  /**
+   * Reads a single sample at an absolute sample index.
+   * @param sampleIndex Absolute sample index.
+   */
+  readSample(sampleIndex: number): number;
+
+  /**
+   * Returns a contiguous sample range.
+   * @param start Inclusive start sample index.
+   * @param end Exclusive end sample index.
+   */
+  readSubarray(start: number, end: number): Float32Array;
+
+  /**
+   * Consumes frames from the adapter source.
+   * @param numFrames Number of frames to consume.
+   */
+  receive(numFrames: number): void;
+
+  /**
+   * Extracts and consumes frames into `output`.
+   * @param output Destination sample array.
+   * @param numFrames Number of frames to extract.
+   */
+  receiveSamples(output: Float32Array, numFrames: number): void;
+}
+
+/**
+ * Write adapter used by `Stretch` so output appends are abstracted over the
+ * target buffer implementation.
+ */
+interface StretchWriteBufferAdapter {
+  /**
+   * Binds adapter writes to the provided output buffer.
+   * @param buffer Destination buffer.
+   */
+  setOutputBuffer(buffer: SampleBuffer): void;
+
+  /**
+   * Appends raw interleaved stereo frames.
+   * @param samples Interleaved stereo source samples.
+   * @param numFrames Number of frames to append.
+   */
+  appendSamples(samples: Float32Array, numFrames: number): void;
+
+  /**
+   * Copies frames from a read adapter into the bound output.
+   * @param source Source adapter.
+   * @param position Source frame offset.
+   * @param numFrames Number of frames to copy.
+   */
+  putFrom(
+    source: StretchReadBufferAdapter,
+    position: number,
+    numFrames: number,
+  ): void;
+}
+
+/** Factory for stretch input adapters. */
+type StretchInputBufferAdapterFactory = () => StretchReadBufferAdapter;
+
+/**
+ * WSOLA timing parameters that control the time-stretching algorithm.
+ *
+ * @remarks
+ * All time-based fields are in milliseconds. Pass `0` for `sequenceMs` or
+ * `seekWindowMs` to let the algorithm auto-compute values based on tempo.
+ * Omit a field to leave it unchanged.
+ *
+ * @example
+ * stretch.setStretchParameters({ overlapMs: 12, quickSeek: false });
+ */
+export interface StretchParameters {
+  /**
+   * Length of the processing sequence window in milliseconds.
+   * `0` switches to automatic calculation (50–125 ms range based on tempo).
+   */
+  sequenceMs?: number;
+
+  /**
+   * Length of the seek window in milliseconds.
+   * `0` switches to automatic calculation (15–25 ms range based on tempo).
+   */
+  seekWindowMs?: number;
+
+  /**
+   * Overlap crossfade length in milliseconds.
+   * Must be greater than `0`. Values less than `1 ms` (after sample-rate conversion) are clamped to 16 samples.
+   */
+  overlapMs?: number;
+
+  /**
+   * Whether to use the fast multi-pass seek algorithm.
+   * `true` (default) uses a quick scan; `false` performs an exhaustive search for better quality at lower tempos.
+   */
+  quickSeek?: boolean;
+}
+
+export interface StretchConstructorOptions {
+  /** Initial processing sample rate in Hz.
+   *
+   * @defaultValue 44100
+   */
+  sampleRate?: number;
+  /** Whether to allocate internal input/output buffers. */
+  createBuffers?: boolean;
+  /** Factory for creating stretch input adapters. */
+  inputBufferAdapterFactory?: StretchInputBufferAdapterFactory;
+  /** Factory for creating chain input/output buffers. */
+  sampleBufferFactory?: () => SampleBuffer;
+}
+
+/**
+ * Read adapter optimized for FIFO-backed buffers with a generic fallback path.
+ */
+class FifoStretchBufferAdapter implements StretchReadBufferAdapter {
+  private buffer: FifoSampleBuffer | null;
+  private readonly fallbackBuffer: FifoSampleBuffer;
+  private fallbackScratch: Float32Array;
+
+  constructor() {
+    this.buffer = null;
+    this.fallbackBuffer = new FifoSampleBuffer();
+    this.fallbackScratch = new Float32Array(0);
+  }
+
+  /**
+   * @param buffer Source buffer to expose through FIFO-style reads.
+   */
+  setBuffer(buffer: SampleBuffer): void {
+    if (buffer instanceof FifoSampleBuffer) {
+      this.buffer = buffer;
+      return;
+    }
+
+    const frameCount = buffer.frameCount;
+    if (frameCount > 0) {
+      const sampleCount = frameCount * 2;
+      if (this.fallbackScratch.length < sampleCount) {
+        this.fallbackScratch = new Float32Array(sampleCount);
+      }
+      buffer.extract(this.fallbackScratch, 0, frameCount);
+      this.fallbackBuffer.clear();
+      this.fallbackBuffer.putSamples(this.fallbackScratch, 0, frameCount);
+      buffer.receive(frameCount);
+    } else {
+      this.fallbackBuffer.clear();
+    }
+
+    this.buffer = this.fallbackBuffer;
+  }
+
+  /**
+   * Returns the currently bound FIFO buffer.
+   * @throws Error when `setBuffer` has not been called yet.
+   */
+  private getBoundBuffer(): FifoSampleBuffer {
+    if (this.buffer === null) {
+      throw new Error('buffer is not set');
+    }
+    return this.buffer;
+  }
+
+  get frameCount(): number {
+    return this.getBoundBuffer().frameCount;
+  }
+
+  get startIndex(): number {
+    return this.getBoundBuffer().startIndex;
+  }
+
+  readSample(sampleIndex: number): number {
+    const boundBuffer = this.getBoundBuffer();
+    const start = boundBuffer.startIndex;
+    const end = start + boundBuffer.frameCount * 2;
+    if (sampleIndex < start || sampleIndex >= end) {
+      return 0;
+    }
+    return boundBuffer.vector[sampleIndex];
+  }
+
+  readSubarray(start: number, end: number): Float32Array {
+    return this.getBoundBuffer().vector.subarray(start, end);
+  }
+
+  receive(numFrames: number): void {
+    this.getBoundBuffer().receive(numFrames);
+  }
+
+  receiveSamples(output: Float32Array, numFrames: number): void {
+    this.getBoundBuffer().receiveSamples(output, numFrames);
+  }
+}
+
+class GenericStretchWriteBufferAdapter implements StretchWriteBufferAdapter {
+  private buffer: SampleBuffer | null;
+
+  constructor() {
+    this.buffer = null;
+  }
+
+  setOutputBuffer(buffer: SampleBuffer): void {
+    this.buffer = buffer;
+  }
+
+  /**
+   * Returns the currently bound output buffer.
+   * @throws Error when `setOutputBuffer` has not been called.
+   */
+  private getBoundBuffer(): SampleBuffer {
+    if (this.buffer === null) {
+      throw new Error('output buffer is not set');
+    }
+    return this.buffer;
+  }
+
+  appendSamples(samples: Float32Array, numFrames: number): void {
+    this.getBoundBuffer().putSamples(samples, 0, numFrames);
+  }
+
+  putFrom(
+    source: StretchReadBufferAdapter,
+    position: number,
+    numFrames: number,
+  ): void {
+    const sourceStart = source.startIndex + position * 2;
+    const sourceEnd = sourceStart + numFrames * 2;
+    const chunk = source.readSubarray(sourceStart, sourceEnd);
+    this.getBoundBuffer().putSamples(chunk, 0, numFrames);
+  }
+}
+
+class CircularStretchInputBufferAdapter implements StretchReadBufferAdapter {
+  private readonly circularBuffer: CircularSampleBuffer;
+  private rangeScratch: Float32Array;
+
+  constructor() {
+    this.circularBuffer = new CircularSampleBuffer();
+    this.rangeScratch = new Float32Array(0);
+  }
+
+  /**
+   * Binds a source buffer and stages its readable frames into the internal
+   * circular storage.
+   *
+   * @param buffer Source buffer to import.
+   */
+  setBuffer(buffer: SampleBuffer): void {
+    if (buffer instanceof FifoSampleBuffer) {
+      const frames = buffer.frameCount;
+      if (frames > 0) {
+        this.circularBuffer.pushSamples(buffer.vector, buffer.position, frames);
+        buffer.receive(frames);
+      }
+      return;
+    }
+
+    const frames = buffer.frameCount;
+    if (frames > 0) {
+      const sampleCount = frames * 2;
+      if (this.rangeScratch.length < sampleCount) {
+        this.rangeScratch = new Float32Array(sampleCount);
+      }
+      buffer.extract(this.rangeScratch, 0, frames);
+      this.circularBuffer.pushSamples(this.rangeScratch, 0, frames);
+      buffer.receive(frames);
+    }
+  }
+
+  get frameCount(): number {
+    return this.circularBuffer.frameCount;
+  }
+
+  get startIndex(): number {
+    return 0;
+  }
+
+  readSample(sampleIndex: number): number {
+    return this.circularBuffer.readSample(sampleIndex);
+  }
+
+  /**
+   * Returns a contiguous range from circular storage, padding trailing values
+   * with zeros when the requested range extends past available data.
+   */
+  readSubarray(start: number, end: number): Float32Array {
+    const normalizedStart = Math.max(0, Math.floor(start));
+    const normalizedEnd = Math.max(normalizedStart, Math.floor(end));
+    const requestedSamples = normalizedEnd - normalizedStart;
+    const requestedFrames = Math.floor(requestedSamples / 2);
+
+    if (requestedFrames <= 0) {
+      return this.rangeScratch.subarray(0, 0);
+    }
+
+    const needed = requestedFrames * 2;
+    if (this.rangeScratch.length < needed) {
+      this.rangeScratch = new Float32Array(needed);
+    }
+
+    const sourceFrameOffset = Math.floor(normalizedStart / 2);
+    const readFrames = this.circularBuffer.extract(
+      this.rangeScratch,
+      sourceFrameOffset,
+      requestedFrames,
+      false,
+    );
+
+    const readSamples = readFrames * 2;
+    if (readSamples < needed) {
+      this.rangeScratch.fill(0, readSamples, needed);
+    }
+
+    return this.rangeScratch.subarray(0, needed);
+  }
+
+  receive(numFrames: number): void {
+    this.circularBuffer.dropFrames(numFrames);
+  }
+
+  receiveSamples(output: Float32Array, numFrames: number): void {
+    this.circularBuffer.extract(output, 0, numFrames, true);
+  }
+}
+
+/**
+ * Creates a stretch input adapter that reads from FIFO-compatible buffers.
+ */
+export const createFifoStretchInputBufferAdapter: StretchInputBufferAdapterFactory =
+  () => new FifoStretchBufferAdapter();
+
+/**
+ * Creates a stretch input adapter backed by `CircularSampleBuffer`.
+ */
+export const createCircularStretchInputBufferAdapter: StretchInputBufferAdapterFactory =
+  () => new CircularStretchInputBufferAdapter();
+const USE_AUTO_SEQUENCE_LEN = 0;
+const DEFAULT_SEQUENCE_MS = USE_AUTO_SEQUENCE_LEN;
+
+const USE_AUTO_SEEKWINDOW_LEN = 0;
+const DEFAULT_SEEKWINDOW_MS = USE_AUTO_SEEKWINDOW_LEN;
+
+const DEFAULT_OVERLAP_MS = 8;
+
+const AUTOSEQ_TEMPO_LOW = 0.25;
+const AUTOSEQ_TEMPO_TOP = 4.0;
+
+const AUTOSEQ_AT_MIN = 125.0;
+const AUTOSEQ_AT_MAX = 50.0;
+const AUTOSEQ_K =
+  (AUTOSEQ_AT_MAX - AUTOSEQ_AT_MIN) / (AUTOSEQ_TEMPO_TOP - AUTOSEQ_TEMPO_LOW);
+const AUTOSEQ_C = AUTOSEQ_AT_MIN - AUTOSEQ_K * AUTOSEQ_TEMPO_LOW;
+
+const AUTOSEEK_AT_MIN = 25.0;
+const AUTOSEEK_AT_MAX = 15.0;
+const AUTOSEEK_K =
+  (AUTOSEEK_AT_MAX - AUTOSEEK_AT_MIN) / (AUTOSEQ_TEMPO_TOP - AUTOSEQ_TEMPO_LOW);
+const AUTOSEEK_C = AUTOSEEK_AT_MIN - AUTOSEEK_K * AUTOSEQ_TEMPO_LOW;
+const NORMALIZED_CORRELATION_EPSILON = 1e-12;
+const QUICK_SEEK_FALLBACK_THRESHOLD = 256;
+const QUICK_SEEK_MIN_VALID_CANDIDATES = 8;
+
+/**
+ * Time-stretch processor for tempo adjustment without affecting pitch.
+ * Used internally by SoundTouch for time-stretching audio.
+ */
+export default class Stretch
+  extends AbstractSamplePipe<SampleBuffer, SampleBuffer>
+  implements StretchPipe
+{
+  private readonly inputBufferAdapterFactory: StretchInputBufferAdapterFactory;
+  private readonly sampleBufferFactory: () => SampleBuffer;
+  private readonly inputBufferAdapter: StretchReadBufferAdapter;
+  private readonly outputBufferAdapter: StretchWriteBufferAdapter;
+  private overlapScratch: Float32Array;
+
+  private _quickSeek: boolean;
+  private midBufferDirty: boolean;
+  midBuffer: Float32Array | null;
+  private refMidBuffer!: Float32Array;
+  private refMidBufferEnergy: number;
+  overlapLength: number;
+  private autoSeqSetting: boolean;
+  private autoSeekSetting: boolean;
+  _tempo: number;
+  private sampleRate!: number;
+  private _overlapMs!: number;
+  sequenceMs!: number;
+  seekWindowMs!: number;
+  private seekWindowLength!: number;
+  private seekLength!: number;
+  private nominalSkip!: number;
+  private skipFract!: number;
+  sampleReq!: number;
+
+  /**
+   * Creates a Stretch instance.
+   * @param options Constructor options.
+   */
+  constructor({
+    sampleRate = 44100,
+    createBuffers = false,
+    inputBufferAdapterFactory = createFifoStretchInputBufferAdapter,
+    sampleBufferFactory = () => new FifoSampleBuffer(),
+  }: StretchConstructorOptions = {}) {
+    super({
+      createBuffers,
+      inputBufferFactory: sampleBufferFactory,
+      outputBufferFactory: sampleBufferFactory,
+    });
+    this.inputBufferAdapterFactory = inputBufferAdapterFactory;
+    this.sampleBufferFactory = sampleBufferFactory;
+    this.inputBufferAdapter = inputBufferAdapterFactory();
+    this.outputBufferAdapter = new GenericStretchWriteBufferAdapter();
+    this.overlapScratch = new Float32Array(0);
+    this._quickSeek = true;
+    this.midBufferDirty = true;
+
+    this.midBuffer = null;
+    this.refMidBufferEnergy = 0;
+    this.overlapLength = 0;
+
+    this.autoSeqSetting = true;
+    this.autoSeekSetting = true;
+
+    this._tempo = 1;
+    this.setParameters(
+      sampleRate,
+      DEFAULT_SEQUENCE_MS,
+      DEFAULT_SEEKWINDOW_MS,
+      DEFAULT_OVERLAP_MS,
+    );
+  }
+
+  override clear(): void {
+    super.clear();
+    this.clearMidBuffer();
+  }
+
+  clearMidBuffer(): void {
+    this.midBufferDirty = true;
+
+    if (this.midBuffer) {
+      this.midBuffer.fill(0);
+    }
+
+    if (this.refMidBuffer) {
+      this.refMidBuffer.fill(0);
+    }
+
+    this.skipFract = 0;
+  }
+
+  setParameters(
+    sampleRate: number,
+    sequenceMs: number,
+    seekWindowMs: number,
+    overlapMs: number,
+  ): void {
+    if (sampleRate > 0) {
+      this.sampleRate = sampleRate;
+    }
+
+    if (overlapMs > 0) {
+      this._overlapMs = overlapMs;
+    }
+
+    if (sequenceMs > 0) {
+      this.sequenceMs = sequenceMs;
+      this.autoSeqSetting = false;
+    } else {
+      this.autoSeqSetting = true;
+    }
+
+    if (seekWindowMs > 0) {
+      this.seekWindowMs = seekWindowMs;
+      this.autoSeekSetting = false;
+    } else {
+      this.autoSeekSetting = true;
+    }
+
+    this.calculateSequenceParameters();
+    this.calculateOverlapLength(this._overlapMs);
+    this.updateTempoDerivedState();
+  }
+
+  set tempo(newTempo: number) {
+    this._tempo = newTempo;
+    this.updateTempoDerivedState();
+  }
+
+  get tempo(): number {
+    return this._tempo;
+  }
+
+  get inputChunkSize(): number {
+    return this.sampleReq;
+  }
+
+  get outputChunkSize(): number {
+    return (
+      this.overlapLength +
+      Math.max(0, this.seekWindowLength - 2 * this.overlapLength)
+    );
+  }
+
+  calculateOverlapLength(overlapInMsec = 0): void {
+    let newOvl = (this.sampleRate * overlapInMsec) / 1000;
+    newOvl = newOvl < 16 ? 16 : newOvl;
+
+    // must be divisible by 8
+    newOvl -= newOvl % 8;
+
+    if (newOvl === this.overlapLength && this.midBuffer !== null) {
+      return;
+    }
+
+    this.overlapLength = newOvl;
+    const needed = this.overlapLength * 2;
+
+    if (!this.refMidBuffer || this.refMidBuffer.length < needed) {
+      this.refMidBuffer = new Float32Array(needed);
+    }
+    if (!this.midBuffer || this.midBuffer.length < needed) {
+      this.midBuffer = new Float32Array(needed);
+    }
+  }
+
+  private checkLimits(x: number, mi: number, ma: number): number {
+    return x < mi ? mi : x > ma ? ma : x;
+  }
+
+  private calculateSequenceParameters(): void {
+    if (this.autoSeqSetting) {
+      let seq = AUTOSEQ_C + AUTOSEQ_K * this._tempo;
+      seq = this.checkLimits(seq, AUTOSEQ_AT_MAX, AUTOSEQ_AT_MIN);
+      this.sequenceMs = Math.floor(seq + 0.5);
+    }
+
+    if (this.autoSeekSetting) {
+      let seek = AUTOSEEK_C + AUTOSEEK_K * this._tempo;
+      seek = this.checkLimits(seek, AUTOSEEK_AT_MAX, AUTOSEEK_AT_MIN);
+      this.seekWindowMs = Math.floor(seek + 0.5);
+    }
+
+    this.seekWindowLength = Math.floor(
+      (this.sampleRate * this.sequenceMs) / 1000,
+    );
+    this.seekLength = Math.floor((this.sampleRate * this.seekWindowMs) / 1000);
+    this.normalizeWindowInvariants();
+  }
+
+  private normalizeWindowInvariants(): void {
+    this.seekLength = Math.max(1, this.seekLength);
+    this.seekWindowLength = Math.max(this.seekWindowLength, this.overlapLength);
+  }
+
+  private updateTempoDerivedState(): void {
+    this.calculateSequenceParameters();
+    this.nominalSkip =
+      this._tempo * (this.seekWindowLength - this.overlapLength);
+    this.skipFract = 0;
+    const intskip = Math.floor(this.nominalSkip + 0.5);
+    this.sampleReq =
+      Math.max(intskip + this.overlapLength, this.seekWindowLength) +
+      this.seekLength;
+  }
+
+  /**
+   * Whether the fast multi-pass seek algorithm is active.
+   * @returns `true` if quick seek is enabled (default); `false` for exhaustive search.
+   */
+  get quickSeek(): boolean {
+    return this._quickSeek;
+  }
+
+  set quickSeek(enable: boolean) {
+    this._quickSeek = enable;
+  }
+
+  /**
+   * Current overlap crossfade length in milliseconds.
+   * @returns The overlap period used at the current sample rate.
+   */
+  get overlapMs(): number {
+    return this._overlapMs;
+  }
+
+  /**
+   * Sets the overlap crossfade length and recalculates derived parameters.
+   * @param ms Overlap period in milliseconds (must be > 0).
+   */
+  set overlapMs(ms: number) {
+    if (ms > 0) {
+      this._overlapMs = ms;
+      this.calculateOverlapLength(this._overlapMs);
+      this.calculateSequenceParameters();
+      this.updateTempoDerivedState();
+    }
+  }
+
+  /**
+   * Applies a partial set of WSOLA timing parameters.
+   *
+   * @remarks
+   * Only the provided fields are updated; omitted fields remain unchanged.
+   * Pass `sequenceMs: 0` or `seekWindowMs: 0` to switch that dimension back to auto-calculation.
+   *
+   * @param params Partial set of WSOLA timing parameters to apply.
+   *
+   * @example
+   * stretch.setStretchParameters({ overlapMs: 12, quickSeek: false });
+   */
+  setStretchParameters(params: StretchParameters): void {
+    if (params.quickSeek !== undefined) {
+      this._quickSeek = params.quickSeek;
+    }
+
+    let needsRecalc = false;
+
+    if (params.sequenceMs !== undefined) {
+      if (params.sequenceMs > 0) {
+        this.sequenceMs = params.sequenceMs;
+        this.autoSeqSetting = false;
+      } else {
+        this.autoSeqSetting = true;
+      }
+      needsRecalc = true;
+    }
+
+    if (params.seekWindowMs !== undefined) {
+      if (params.seekWindowMs > 0) {
+        this.seekWindowMs = params.seekWindowMs;
+        this.autoSeekSetting = false;
+      } else {
+        this.autoSeekSetting = true;
+      }
+      needsRecalc = true;
+    }
+
+    if (params.overlapMs !== undefined && params.overlapMs > 0) {
+      this._overlapMs = params.overlapMs;
+      this.calculateOverlapLength(this._overlapMs);
+      needsRecalc = true;
+    }
+
+    if (needsRecalc) {
+      this.calculateSequenceParameters();
+      this.updateTempoDerivedState();
+    }
+  }
+
+  clone(): Stretch {
+    const result = new Stretch({
+      createBuffers: false,
+      inputBufferAdapterFactory: this.inputBufferAdapterFactory,
+      sampleBufferFactory: this.sampleBufferFactory,
+    });
+    result.tempo = this._tempo;
+    result.setParameters(
+      this.sampleRate,
+      this.sequenceMs,
+      this.seekWindowMs,
+      this._overlapMs,
+    );
+    return result;
+  }
+
+  seekBestOverlapPosition(inputBuffer?: StretchReadBufferAdapter): number {
+    const resolvedInputBuffer = inputBuffer ?? this.getInputBufferAdapter();
+    if (!this._quickSeek || this.seekLength <= QUICK_SEEK_FALLBACK_THRESHOLD) {
+      return this.seekBestOverlapPositionStereo(resolvedInputBuffer);
+    }
+    return this.seekBestOverlapPositionStereoQuick(resolvedInputBuffer);
+  }
+
+  private seekBestOverlapPositionStereo(
+    inputBuffer: StretchReadBufferAdapter,
+  ): number {
+    let bestOffset: number;
+    let bestCorrelation: number;
+    let correlation: number;
+
+    this.preCalculateCorrelationReferenceStereo();
+
+    bestOffset = 0;
+    bestCorrelation = -Infinity;
+
+    for (let i = 0; i < this.seekLength; i++) {
+      correlation = this.calculateCrossCorrelationStereo(
+        2 * i,
+        this.refMidBuffer,
+        inputBuffer,
+      );
+
+      if (correlation > bestCorrelation) {
+        bestCorrelation = correlation;
+        bestOffset = i;
+      }
+    }
+
+    return bestOffset;
+  }
+
+  private seekBestOverlapPositionStereoQuick(
+    inputBuffer: StretchReadBufferAdapter,
+  ): number {
+    let bestOffset: number;
+    let bestCorrelation: number;
+    let correlation: number;
+    let correlationOffset: number;
+    let tempOffset: number;
+    let evaluatedCandidates: number;
+
+    this.preCalculateCorrelationReferenceStereo();
+
+    bestCorrelation = this.calculateCrossCorrelationStereo(
+      0,
+      this.refMidBuffer,
+      inputBuffer,
+    );
+    evaluatedCandidates = 1;
+    bestOffset = 0;
+    correlationOffset = 0;
+
+    for (let scanCount = 0; scanCount < 4; scanCount++) {
+      let previousTempOffset = Number.MIN_SAFE_INTEGER;
+      const scanOffsets = this.getQuickScanOffsets(scanCount);
+      for (const scanOffset of scanOffsets) {
+        tempOffset = correlationOffset + scanOffset;
+        if (tempOffset === previousTempOffset) {
+          continue;
+        }
+        previousTempOffset = tempOffset;
+        if (tempOffset < 0) {
+          continue;
+        }
+        if (tempOffset >= this.seekLength) {
+          continue;
+        }
+
+        correlation = this.calculateCrossCorrelationStereo(
+          2 * tempOffset,
+          this.refMidBuffer,
+          inputBuffer,
+        );
+        evaluatedCandidates++;
+
+        if (correlation > bestCorrelation) {
+          bestCorrelation = correlation;
+          bestOffset = tempOffset;
+        }
+      }
+      correlationOffset = bestOffset;
+    }
+
+    if (evaluatedCandidates < QUICK_SEEK_MIN_VALID_CANDIDATES) {
+      return this.seekBestOverlapPositionStereo(inputBuffer);
+    }
+
+    return bestOffset;
+  }
+
+  private getQuickScanOffsets(stage: number): readonly number[] {
+    const maxOffset = Math.max(1, this.seekLength - 1);
+    if (stage === 0) {
+      return this.generateFractionalScanOffsets(maxOffset, 2, 1, 14, 24);
+    }
+
+    if (stage === 1) {
+      return this.generateSymmetricScanOffsets(maxOffset, 0.2);
+    }
+
+    if (stage === 2) {
+      return this.generateSymmetricScanOffsets(maxOffset, 0.06);
+    }
+
+    return this.generateSymmetricScanOffsets(maxOffset, 0.015);
+  }
+
+  private generateFractionalScanOffsets(
+    maxOffset: number,
+    startNumerator: number,
+    stepNumerator: number,
+    denominator: number,
+    steps: number,
+  ): readonly number[] {
+    const offsets: number[] = [];
+    const seen = new Set<number>();
+    const safeDenominator = Math.max(1, denominator);
+    const safeSteps = Math.max(1, steps);
+
+    for (let i = 0; i < safeSteps; i++) {
+      const numerator = startNumerator + i * stepNumerator;
+      const value = Math.round((maxOffset * numerator) / safeDenominator);
+      if (value <= 0 || value >= this.seekLength || seen.has(value)) {
+        continue;
+      }
+      seen.add(value);
+      offsets.push(value);
+    }
+
+    return offsets;
+  }
+
+  private generateSymmetricScanOffsets(
+    maxOffset: number,
+    spanRatio: number,
+  ): readonly number[] {
+    const span = Math.max(1, Math.round(maxOffset * spanRatio));
+    const scales = [1, 0.75, 0.5, 0.25];
+    const negative: number[] = [];
+    const positive: number[] = [];
+    const seen = new Set<number>();
+
+    for (const scale of scales) {
+      const magnitude = Math.max(1, Math.round(span * scale));
+      const neg = -magnitude;
+      const pos = magnitude;
+      if (!seen.has(neg)) {
+        seen.add(neg);
+        negative.push(neg);
+      }
+      if (!seen.has(pos)) {
+        seen.add(pos);
+        positive.push(pos);
+      }
+    }
+
+    return negative.concat(positive);
+  }
+
+  private preCalculateCorrelationReferenceStereo(): void {
+    let energy = 0;
+    for (let i = 0; i < this.overlapLength; i++) {
+      const temp = i * (this.overlapLength - i);
+      const ctx = i * 2;
+      const left = this.midBuffer![ctx] * temp;
+      const right = this.midBuffer![ctx + 1] * temp;
+      this.refMidBuffer[ctx] = left;
+      this.refMidBuffer[ctx + 1] = right;
+      energy += left * left + right * right;
+    }
+    this.refMidBufferEnergy = energy;
+  }
+
+  private calculateCrossCorrelationStereo(
+    mixingPos: number,
+    compare: Float32Array,
+    inputBuffer: StretchReadBufferAdapter,
+  ): number {
+    mixingPos += inputBuffer.startIndex;
+
+    let dot = 0;
+    let sourceEnergy = 0;
+    const calcLength = 2 * this.overlapLength;
+    const source = inputBuffer.readSubarray(mixingPos, mixingPos + calcLength);
+
+    for (let i = 0; i < calcLength; i += 2) {
+      const sourceLeft = i < source.length ? source[i] : 0;
+      const sourceRight = i + 1 < source.length ? source[i + 1] : 0;
+      const compareLeft = compare[i];
+      const compareRight = compare[i + 1];
+      dot += sourceLeft * compareLeft + sourceRight * compareRight;
+      sourceEnergy += sourceLeft * sourceLeft + sourceRight * sourceRight;
+    }
+
+    if (
+      sourceEnergy <= NORMALIZED_CORRELATION_EPSILON ||
+      this.refMidBufferEnergy <= NORMALIZED_CORRELATION_EPSILON
+    ) {
+      return -1;
+    }
+
+    return dot / Math.sqrt(sourceEnergy * this.refMidBufferEnergy);
+  }
+
+  private overlapStereo(
+    inputPosition: number,
+    inputBuffer: StretchReadBufferAdapter,
+    outputBuffer: StretchWriteBufferAdapter,
+  ): void {
+    inputPosition += inputBuffer.startIndex;
+    const overlapSamples = this.overlapLength * 2;
+    if (this.overlapScratch.length < overlapSamples) {
+      this.overlapScratch = new Float32Array(overlapSamples);
+    }
+    const output = this.overlapScratch;
+    const input = inputBuffer.readSubarray(
+      inputPosition,
+      inputPosition + overlapSamples,
+    );
+
+    const frameScale = 1 / this.overlapLength;
+
+    for (let i = 0; i < this.overlapLength; i++) {
+      const tempFrame = (this.overlapLength - i) * frameScale;
+      const fi = i * frameScale;
+      const ctx = 2 * i;
+      const inputLeft = ctx < input.length ? input[ctx] : 0;
+      const inputRight = ctx + 1 < input.length ? input[ctx + 1] : 0;
+      output[ctx] = inputLeft * fi + this.midBuffer![ctx] * tempFrame;
+      output[ctx + 1] = inputRight * fi + this.midBuffer![ctx + 1] * tempFrame;
+    }
+
+    outputBuffer.appendSamples(output, this.overlapLength);
+  }
+
+  process(): void {
+    const inputBuffer = this.getInputBufferAdapter();
+    const outputBuffer = this.getOutputBufferAdapter();
+
+    if (!this.bootstrapMidBuffer(inputBuffer)) {
+      return;
+    }
+
+    while (inputBuffer.frameCount >= this.sampleReq) {
+      this.processOneWindow(inputBuffer, outputBuffer);
+    }
+  }
+
+  private bootstrapMidBuffer(inputBuffer: StretchReadBufferAdapter): boolean {
+    if (!this.midBufferDirty) {
+      return true;
+    }
+    if (inputBuffer.frameCount < this.overlapLength) {
+      return false;
+    }
+    const needed = this.overlapLength * 2;
+    if (!this.midBuffer || this.midBuffer.length < needed) {
+      this.midBuffer = new Float32Array(needed);
+    }
+    inputBuffer.receiveSamples(this.midBuffer, this.overlapLength);
+    this.midBufferDirty = false;
+    return true;
+  }
+
+  private processOneWindow(
+    inputBuffer: StretchReadBufferAdapter,
+    outputBuffer: StretchWriteBufferAdapter,
+  ): void {
+    const offset = this.seekBestOverlapPosition(inputBuffer);
+    this.overlapStereo(2 * Math.floor(offset), inputBuffer, outputBuffer);
+
+    const middleFrames = this.seekWindowLength - 2 * this.overlapLength;
+    if (middleFrames > 0) {
+      outputBuffer.putFrom(
+        inputBuffer,
+        offset + this.overlapLength,
+        middleFrames,
+      );
+    }
+
+    this.captureOverlapHistory(offset, inputBuffer);
+    this.advanceInputByNominalSkip(inputBuffer);
+  }
+
+  private captureOverlapHistory(
+    offset: number,
+    inputBuffer: StretchReadBufferAdapter,
+  ): void {
+    const start =
+      inputBuffer.startIndex +
+      2 * (offset + this.seekWindowLength - this.overlapLength);
+    this.midBuffer!.set(
+      inputBuffer.readSubarray(start, start + 2 * this.overlapLength),
+    );
+  }
+
+  private advanceInputByNominalSkip(
+    inputBuffer: StretchReadBufferAdapter,
+  ): void {
+    this.skipFract += this.nominalSkip;
+    const overlapSkip = Math.floor(this.skipFract);
+    this.skipFract -= overlapSkip;
+    inputBuffer.receive(overlapSkip);
+  }
+
+  private getInputBufferAdapter(): StretchReadBufferAdapter {
+    if (this._inputBuffer === null) {
+      throw new Error('inputBuffer is not set');
+    }
+    this.inputBufferAdapter.setBuffer(this._inputBuffer);
+    return this.inputBufferAdapter;
+  }
+
+  private getOutputBufferAdapter(): StretchWriteBufferAdapter {
+    if (this._outputBuffer === null) {
+      throw new Error('outputBuffer is not set');
+    }
+    this.outputBufferAdapter.setOutputBuffer(this._outputBuffer);
+    return this.outputBufferAdapter;
+  }
+}
+
+===== packages/core/src/StretchPipe.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import type { SampleBuffer, SampleBufferType } from './SampleBuffer.js';
+import type { StretchParameters } from './Stretch.js';
+
+/**
+ * Structural interface for a WSOLA time-stretch processing stage.
+ *
+ * @remarks
+ * Implemented by the built-in `Stretch` class. Expose this interface as the type
+ * for custom stretch implementations supplied via `SoundTouchOptions.stretchFactory`
+ * so callers can swap in a phase vocoder or any other algorithm without subclassing.
+ *
+ * @example
+ * const myFactory: StretchFactory = (sampleRate, opts) => new PhaseVocoderStretch(sampleRate, opts);
+ * const st = new SoundTouch({ stretchFactory: myFactory });
+ */
+export interface StretchPipe {
+  /** Input buffer that feeds audio frames into the stretch stage. */
+  inputBuffer: SampleBuffer | null;
+  /** Output buffer that the stretch stage writes processed frames into. */
+  outputBuffer: SampleBuffer | null;
+  /** Tempo multiplier (1.0 = original speed). */
+  tempo: number;
+  /** Minimum number of input frames required before the stage can produce output. */
+  readonly sampleReq: number;
+
+  /**
+   * Resets all internal state, including the mid-buffer.
+   */
+  clear(): void;
+
+  /**
+   * Resets only the overlap mid-buffer without touching the sample buffers.
+   */
+  clearMidBuffer(): void;
+
+  /**
+   * Runs one processing step, consuming frames from `inputBuffer` and writing to `outputBuffer`.
+   */
+  process(): void;
+
+  /**
+   * Configures the WSOLA timing parameters.
+   *
+   * @param sampleRate Processing sample rate in Hz.
+   * @param sequenceMs Sequence window length in ms; `0` = auto.
+   * @param seekWindowMs Seek window length in ms; `0` = auto.
+   * @param overlapMs Crossfade overlap length in ms.
+   */
+  setParameters(
+    sampleRate: number,
+    sequenceMs: number,
+    seekWindowMs: number,
+    overlapMs: number,
+  ): void;
+
+  /**
+   * Applies a partial set of WSOLA timing parameters without requiring all four values.
+   *
+   * @param params Partial timing parameters to update.
+   */
+  setStretchParameters(params: StretchParameters): void;
+
+  /**
+   * Creates an independent copy with the same configuration and state.
+   * @returns A new `StretchPipe` instance cloned from this one.
+   */
+  clone(): StretchPipe;
+}
+
+/**
+ * Options passed to a `StretchFactory` when `SoundTouch` creates its stretch stage.
+ */
+export interface StretchFactoryOptions {
+  /** Factory for creating the sample buffers shared with the rest of the pipeline. */
+  sampleBufferFactory: () => SampleBuffer;
+  /** Buffer strategy identifier (passed through from `SoundTouchOptions`). */
+  sampleBufferType: SampleBufferType;
+}
+
+/**
+ * Factory function that creates a custom stretch processing stage.
+ *
+ * @remarks
+ * Pass this to `SoundTouchOptions.stretchFactory` to replace the built-in WSOLA `Stretch`
+ * with a custom implementation (e.g. a phase vocoder).
+ *
+ * @param sampleRate Processing sample rate in Hz.
+ * @param options Additional options supplied by `SoundTouch`.
+ * @returns A `StretchPipe` instance ready to be wired into the processing chain.
+ */
+export type StretchFactory = (
+  sampleRate: number,
+  options: StretchFactoryOptions,
+) => StretchPipe;
+
+===== packages/core/src/testFloatEqual.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Olli Parviainen
+ * Copyright (c) Ryan Berdeen
+ * Copyright (c) Jakub Fiala
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * Tests whether two floating-point numbers differ beyond a fixed epsilon.
+ *
+ * @param a First number to compare.
+ * @param b Second number to compare.
+ * @returns True when the numbers differ by more than epsilon, false otherwise.
+ * @remarks
+ * Uses a fixed epsilon threshold to determine significant difference.
+ */
+export default function isFloatDifferent(a: number, b: number): boolean {
+  return (a > b ? a - b : b - a) > 1e-10;
+}
+
+===== packages/interpolation-strategy-lanczos/src/index.ts =====
+
+export type BuiltInInterpolationStrategy = 'linear' | 'lanczos';
+
+/** Kernel contract compatible with the core interpolation registry. */
+export interface InterpolationKernel {
+  (
+    src: Float32Array,
+    srcOffset: number,
+    numFrames: number,
+    position: number,
+    channel: 0 | 1,
+    state: unknown,
+  ): number;
+  createState?: () => unknown;
+}
+
+export interface InterpolationStrategyRegistration {
+  /** Unique strategy id used by consumers. */
+  readonly id: string;
+  /** Base strategy used when kernel chaining is desired. */
+  readonly baseStrategy?: BuiltInInterpolationStrategy;
+  /** Kernel implementation for interpolation. */
+  readonly kernel?: InterpolationKernel;
+  /** Default params merged with runtime overrides. */
+  readonly defaultParams?: Record<string, number | boolean>;
+  /** Optional params normalizer/validator. */
+  readonly normalizeParams?: (
+    params: Partial<Record<string, number | boolean>> | undefined,
+    defaults: Record<string, number | boolean>,
+  ) => Record<string, number | boolean>;
+  /** Optional hook used to apply params to kernel state. */
+  readonly applyParams?: (
+    state: unknown,
+    params: Record<string, number | boolean>,
+  ) => void;
+}
+
+export interface InterpolationStrategyRegistrar {
+  registerInterpolationStrategy: (
+    registration: InterpolationStrategyRegistration,
+  ) => void;
+}
+
+interface LanczosKernelState {
+  prevSampleL: number;
+  prevSampleR: number;
+  params: LanczosStrategyParams;
+}
+
+/**
+ * Parameters for the Lanczos interpolation strategy.
+ *
+ * @property zeroCrossings Kernel half-width in zero-crossings (2–8, default: 4)
+ * @property normalize If true, output is normalized so weights sum to 1 (default: false)
+ */
+export interface LanczosStrategyParams extends Record<
+  string,
+  number | boolean
+> {
+  zeroCrossings: number;
+  normalize: boolean;
+}
+
+const LANCZOS_DEFAULT_PARAMS: LanczosStrategyParams = {
+  zeroCrossings: 4,
+  normalize: false,
+};
+
+function normalizeLanczosParams(
+  params: Partial<Record<string, number | boolean>> | undefined,
+  defaults: Record<string, number | boolean>,
+): Record<string, number | boolean> {
+  const merged = {
+    ...defaults,
+    ...(params ?? {}),
+  };
+  const zeroCrossings = Math.max(
+    2,
+    Math.min(
+      8,
+      Math.round(
+        Number(merged['zeroCrossings'] ?? defaults['zeroCrossings'] ?? 4),
+      ),
+    ),
+  );
+  const normalize = Boolean(merged['normalize']);
+  return { zeroCrossings, normalize };
+}
+
+function applyLanczosParams(
+  state: unknown,
+  params: Record<string, number | boolean>,
+): void {
+  if (typeof state !== 'object' || state === null) {
+    return;
+  }
+  const record = state as LanczosKernelState;
+  record.params = {
+    zeroCrossings: Math.max(
+      2,
+      Math.round(Number(params['zeroCrossings'] ?? 4)),
+    ),
+    normalize: Boolean(params['normalize']),
+  };
+}
+
+function readFrameSample(
+  src: Float32Array,
+  srcOffset: number,
+  numFrames: number,
+  frameIndex: number,
+  channel: 0 | 1,
+  state: LanczosKernelState,
+): number {
+  if (frameIndex < 0) {
+    return channel === 0 ? state.prevSampleL : state.prevSampleR;
+  }
+
+  if (frameIndex >= numFrames) {
+    const edgeIndex = srcOffset + 2 * (numFrames - 1) + channel;
+    return src[edgeIndex];
+  }
+
+  return src[srcOffset + 2 * frameIndex + channel];
+}
+
+function normalizedSinc(x: number): number {
+  if (x === 0) {
+    return 1;
+  }
+  const value = Math.PI * x;
+  return Math.sin(value) / value;
+}
+
+function lanczosWeight(distance: number, radius: number): number {
+  const absDistance = Math.abs(distance);
+  if (absDistance >= radius) {
+    return 0;
+  }
+  return normalizedSinc(distance) * normalizedSinc(distance / radius);
+}
+
+export const lanczosKernel: InterpolationKernel = (
+  src,
+  srcOffset,
+  numFrames,
+  position,
+  channel,
+  state,
+) => {
+  const kernelState = state as LanczosKernelState;
+  const radius = kernelState.params.zeroCrossings;
+  const normalize = Boolean(kernelState.params.normalize);
+  const center = Math.floor(position);
+  const start = center - (radius - 1);
+  const end = center + radius;
+
+  let numerator = 0;
+  let denominator = 0;
+
+  for (let sampleIndex = start; sampleIndex <= end; sampleIndex += 1) {
+    const distance = position - sampleIndex;
+    const weight = lanczosWeight(distance, radius);
+    numerator +=
+      readFrameSample(
+        src,
+        srcOffset,
+        numFrames,
+        sampleIndex,
+        channel,
+        kernelState,
+      ) * weight;
+    denominator += weight;
+  }
+
+  if (Math.abs(denominator) < 1e-12) {
+    return readFrameSample(
+      src,
+      srcOffset,
+      numFrames,
+      Math.round(position),
+      channel,
+      kernelState,
+    );
+  }
+
+  return normalize ? numerator / denominator : numerator / (denominator || 1);
+};
+
+lanczosKernel.createState = () => ({
+  prevSampleL: 0,
+  prevSampleR: 0,
+  params: { ...LANCZOS_DEFAULT_PARAMS },
+});
+
+/** Default Lanczos strategy registration payload. */
+export const lanczosStrategy: InterpolationStrategyRegistration = {
+  id: 'lanczos',
+  baseStrategy: 'linear',
+  kernel: lanczosKernel,
+  defaultParams: LANCZOS_DEFAULT_PARAMS,
+  normalizeParams: normalizeLanczosParams,
+  applyParams: applyLanczosParams,
+};
+
+/** Registers the Lanczos strategy in a compatible registry. */
+export function registerLanczosStrategy(
+  registry: InterpolationStrategyRegistrar,
+): void {
+  registry.registerInterpolationStrategy(lanczosStrategy);
+}
+
+===== packages/worklet-base/src/index.ts =====
+
+export { SoundTouchProcessorBase } from './SoundTouchProcessorBase.js';
+export { STANDARD_PARAMETER_DESCRIPTORS } from './types.js';
+export type {
+  ParameterDescriptor,
+  ProcessCoreResult,
+  ProcessorMessage,
+  SetInterpolationStrategyMessage,
+  SetInterpolationStrategyParamsMessage,
+  SetStretchParametersMessage,
+} from './types.js';
+
+===== packages/worklet-base/src/SoundTouchProcessorBase.ts =====
+
+/*
+ * SoundTouch JS audio processing library
+ * Copyright (c) Steve 'Cutter' Blades
+ *
+ * Licensed under the Mozilla Public License, v. 2.0.
+ * You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import { SoundTouch, resolveInterpolationStrategy } from '@soundtouchjs/core';
+import type {
+  InterpolationStrategyParams,
+  RateTransposerInterpolationStrategy,
+  SoundTouchOptions,
+  StretchParameters,
+} from '@soundtouchjs/core';
+import type { ProcessCoreResult, ProcessorMessage } from './types.js';
+
+/**
+ * Abstract base class for all SoundTouchJS AudioWorklet processor implementations.
+ *
+ * @remarks
+ * Centralises shared state (pipe, sample buffers, runtime-update queue), the
+ * `applyPendingRuntimeUpdates` helper, and the core DSP pipeline in
+ * `processCore`. Subclasses must implement `process` and `onProcessComplete`.
+ *
+ * The default `process` implementation calls `applyPendingRuntimeUpdates`,
+ * `processCore`, and then `onProcessComplete`. Subclasses that need to
+ * interleave additional logic (e.g. LPC analysis) can override `beforePipeProcess`
+ * and/or `extractSamples` instead of overriding `process` entirely.
+ */
+export abstract class SoundTouchProcessorBase extends AudioWorkletProcessor {
+  /** The SoundTouch DSP pipeline instance. */
+  protected _pipe: SoundTouch;
+  /** Interleaved (L, R, L, R, …) input staging buffer. */
+  protected _samples: Float32Array;
+  /** Interleaved output staging buffer populated by `extractSamples`. */
+  protected _outputSamples: Float32Array;
+  /** Cumulative count of render blocks where the output buffer ran short. */
+  protected _underrunCount = 0;
+  /** Total render blocks processed since construction. */
+  protected _blockCount = 0;
+
+  private _pendingInterpolationStrategy: RateTransposerInterpolationStrategy | null =
+    null;
+  private _pendingInterpolationStrategyParams: Partial<InterpolationStrategyParams> | null =
+    null;
+  private _pendingStretchParameters: StretchParameters | null = null;
+
+  /** Label used in console messages (e.g. `'[SoundTouchProcessor]'`). */
+  protected readonly processorLabel: string;
+
+  /**
+   * Validates and resolves an interpolation strategy id, falling back to
+   * `'lanczos'` if the id is unrecognised.
+   *
+   * @remarks
+   * Call this as a static expression inside the `super()` argument list of a
+   * subclass constructor so that strategy resolution happens before pipe creation.
+   *
+   * @param strategy - The strategy id provided by the caller.
+   * @param processorLabel - Label included in the fallback console message.
+   * @returns The original `strategy` if valid, or `'lanczos'` as a fallback.
+   */
+  public static resolveStrategy(
+    strategy: RateTransposerInterpolationStrategy | undefined,
+    processorLabel: string,
+  ): RateTransposerInterpolationStrategy | undefined {
+    try {
+      if (strategy) {
+        resolveInterpolationStrategy(strategy);
+      }
+      return strategy;
+    } catch {
+      console.info(
+        `${processorLabel} Unknown interpolation strategy id:`,
+        strategy,
+        '— falling back to lanczos.',
+      );
+      return 'lanczos';
+    }
+  }
+
+  /**
+   * @param processorLabel - Label string used in diagnostic messages.
+   * @param pipeOptions - Options forwarded to the `SoundTouch` constructor. The
+   *   `sampleRate` global must be available in the AudioWorklet scope.
+   */
+  constructor(processorLabel: string, pipeOptions: SoundTouchOptions) {
+    super();
+    this.processorLabel = processorLabel;
+    this._pipe = new SoundTouch(pipeOptions);
+    this._samples = new Float32Array(128 * 2);
+    this._outputSamples = new Float32Array(128 * 2);
+
+    const port = this.port;
+    if (port !== undefined) {
+      port.onmessage = (event: MessageEvent<ProcessorMessage>) => {
+        const message = event.data;
+        if (message.type === 'set-interpolation-strategy') {
+          this._pendingInterpolationStrategy = message.strategy;
+          return;
+        }
+        if (message.type === 'set-interpolation-strategy-params') {
+          this._pendingInterpolationStrategyParams = message.params;
+          return;
+        }
+        if (message.type === 'set-stretch-parameters') {
+          this._pendingStretchParameters = message.params;
+        }
+      };
+    }
+  }
+
+  /**
+   * Flushes any pending interpolation-strategy or stretch-parameter change
+   * that arrived via `port.onmessage` since the last render block.
+   *
+   * @remarks
+   * Call this at the top of `process` before touching `_pipe`.
+   */
+  protected applyPendingRuntimeUpdates(): void {
+    if (this._pendingInterpolationStrategy !== null) {
+      try {
+        this._pipe.setInterpolationStrategy(
+          this._pendingInterpolationStrategy,
+        );
+      } catch {
+        console.info(
+          `${this.processorLabel} Failed to switch interpolation strategy:`,
+          this._pendingInterpolationStrategy,
+        );
+      }
+      this._pendingInterpolationStrategy = null;
+    }
+
+    if (this._pendingInterpolationStrategyParams !== null) {
+      try {
+        this._pipe.setInterpolationStrategyParams(
+          this._pendingInterpolationStrategyParams,
+        );
+      } catch {
+        console.info(
+          `${this.processorLabel} Failed to update interpolation strategy params.`,
+        );
+      }
+      this._pendingInterpolationStrategyParams = null;
+    }
+
+    if (this._pendingStretchParameters !== null) {
+      try {
+        this._pipe.setStretchParameters(this._pendingStretchParameters);
+      } catch {
+        console.info(
+          `${this.processorLabel} Failed to update stretch parameters.`,
+        );
+      }
+      this._pendingStretchParameters = null;
+    }
+  }
+
+  /**
+   * Optional hook called after input routing and buffer resize but **before**
+   * the SoundTouch pipe processes the block.
+   *
+   * @remarks
+   * Override in subclasses that need to inspect or transform the raw input
+   * before it enters the DSP pipeline (e.g. computing LPC coefficients).
+   *
+   * @param _leftInput - Left-channel input for this render block.
+   * @param _rightInput - Right-channel input (same as left for mono sources).
+   * @param _frameCount - Number of frames in this block.
+   * @param _parameters - AudioParam k-rate values for this render block.
+   */
+  protected beforePipeProcess(
+    _leftInput: Float32Array,
+    _rightInput: Float32Array,
+    _frameCount: number,
+    _parameters: Record<string, Float32Array>,
+  ): void {
+    return;
+  }
+
+  /**
+   * Extracts rendered frames from the output buffer, writes them to
+   * `leftOutput`/`rightOutput`, zero-fills any gap, and returns RMS/peak metrics.
+   *
+   * @remarks
+   * Override in subclasses that apply post-extraction transforms (e.g. formant
+   * correction). Overrides are responsible for the full extraction, write-back,
+   * silence fill, and returning `{ outputRms, outputPeak }`.
+   *
+   * @param leftOutput - Destination view for the left channel.
+   * @param rightOutput - Destination view for the right channel.
+   * @param frameCount - Total frames expected in this block.
+   * @param toExtract - Frames available to extract (≤ frameCount).
+   * @param _parameters - AudioParam k-rate values (available for overrides).
+   * @returns RMS and peak of the extracted block.
+   */
+  protected extractSamples(
+    leftOutput: Float32Array,
+    rightOutput: Float32Array,
+    frameCount: number,
+    toExtract: number,
+    _parameters: Record<string, Float32Array>,
+  ): { outputRms: number; outputPeak: number } {
+    let outputRms = 0;
+    let outputPeak = 0;
+
+    if (toExtract > 0) {
+      const extracted = this._outputSamples;
+      this._pipe.outputBuffer.extract(extracted, 0, toExtract);
+      this._pipe.outputBuffer.receive(toExtract);
+      let sumSq = 0;
+      let peak = 0;
+      for (let i = 0; i < toExtract; i++) {
+        const l = extracted[i * 2];
+        const r = extracted[i * 2 + 1];
+        leftOutput[i] = Number.isFinite(l) ? l : 0;
+        rightOutput[i] = Number.isFinite(r) ? r : 0;
+        sumSq += l * l + r * r;
+        peak = Math.max(peak, Math.abs(l), Math.abs(r));
+      }
+      outputRms = Math.sqrt(sumSq / (toExtract * 2));
+      outputPeak = peak;
+    }
+
+    for (let i = toExtract; i < frameCount; i++) {
+      leftOutput[i] = 0;
+      rightOutput[i] = 0;
+    }
+
+    return { outputRms, outputPeak };
+  }
+
+  /**
+   * Runs the full DSP pipeline for one render block and returns metrics.
+   *
+   * @remarks
+   * Handles input routing, buffer resize, `beforePipeProcess`, pitch
+   * calculation, sample interleaving, pipe feed/process, counter updates,
+   * and `extractSamples`. Returns `null` when the input is empty or
+   * the output has not been allocated, keeping the processor alive.
+   *
+   * @param inputs - AudioWorklet input buses.
+   * @param outputs - AudioWorklet output buses.
+   * @param parameters - k-rate AudioParam values.
+   * @returns Render-block result, or `null` if inputs are not ready.
+   */
+  protected processCore(
+    inputs: Float32Array[][],
+    outputs: Float32Array[][],
+    parameters: Record<string, Float32Array>,
+  ): ProcessCoreResult | null {
+    const input = inputs[0];
+    const output = outputs[0];
+
+    if (!input || !input.length || !output[0] || !output[0].length) {
+      return null;
+    }
+
+    const leftInput = input[0];
+    // Mono input: duplicate the single channel to both sides of the stereo pipeline.
+    const rightInput = input.length > 1 ? input[1] : input[0];
+    const leftOutput = output[0];
+    // Mono output (outputChannelCount: 1): both channels write to the same array.
+    const rightOutput = output.length > 1 ? output[1] : output[0];
+    const frameCount = leftInput.length;
+
+    if (this._samples.length < frameCount * 2) {
+      this._samples = new Float32Array(frameCount * 2);
+      this._outputSamples = new Float32Array(frameCount * 2);
+    }
+
+    this.beforePipeProcess(leftInput, rightInput, frameCount, parameters);
+
+    const pitch = parameters['pitch'][0];
+    const pitchSemitones = parameters['pitchSemitones'][0];
+    const playbackRate = parameters['playbackRate'][0];
+
+    this._pipe.pitch =
+      (pitch * Math.pow(2, pitchSemitones / 12)) / playbackRate;
+
+    const samples = this._samples;
+    for (let i = 0; i < frameCount; i++) {
+      samples[i * 2] = leftInput[i];
+      samples[i * 2 + 1] = rightInput[i];
+    }
+
+    this._pipe.inputBuffer.putSamples(samples, 0, frameCount);
+    this._pipe.process();
+
+    const outputBuffer = this._pipe.outputBuffer;
+    const available = outputBuffer.frameCount;
+    const toExtract = Math.min(available, frameCount);
+
+    this._blockCount++;
+    if (available < frameCount) {
+      this._underrunCount++;
+    }
+
+    const { outputRms, outputPeak } = this.extractSamples(
+      leftOutput,
+      rightOutput,
+      frameCount,
+      toExtract,
+      parameters,
+    );
+
+    return {
+      frameCount,
+      toExtract,
+      available,
+      leftInput,
+      rightInput,
+      leftOutput,
+      rightOutput,
+      outputRms,
+      outputPeak,
+    };
+  }
+
+  /**
+   * Called after a successful `processCore` invocation with the render-block result.
+   *
+   * @remarks
+   * Implement this to post processor-specific metrics to the main thread.
+   * The default `process` implementation calls this after `processCore`.
+   *
+   * @param result - Data from the completed render block.
+   */
+  protected abstract onProcessComplete(result: ProcessCoreResult): void;
+
+  /**
+   * AudioWorkletProcessor render callback. Keeps the processor alive by always returning `true`.
+   *
+   * @remarks
+   * The default implementation calls `applyPendingRuntimeUpdates`, `processCore`,
+   * and `onProcessComplete`. Override only when the execution order must differ
+   * (e.g. pre-pipe analysis steps not covered by `beforePipeProcess`).
+   *
+   * @param inputs - AudioWorklet input buses.
+   * @param outputs - AudioWorklet output buses.
+   * @param parameters - k-rate AudioParam values.
+   * @returns Always `true` to keep the processor alive.
+   */
+  process(
+    inputs: Float32Array[][],
+    outputs: Float32Array[][],
+    parameters: Record<string, Float32Array>,
+  ): boolean {
+    this.applyPendingRuntimeUpdates();
+    const result = this.processCore(inputs, outputs, parameters);
+    if (result !== null) {
+      this.onProcessComplete(result);
+    }
+    return true;
+  }
+}
+
+===== packages/worklet-base/src/types.ts =====
+
+import type {
+  InterpolationStrategyParams,
+  RateTransposerInterpolationStrategy,
+  StretchParameters,
+} from '@soundtouchjs/core';
+
+/** AudioParam descriptor shape expected by the worklet runtime. */
+export interface ParameterDescriptor {
+  name: string;
+  defaultValue: number;
+  minValue: number;
+  maxValue: number;
+  automationRate: 'k-rate' | 'a-rate';
+}
+
+/**
+ * Standard pitch, pitchSemitones, and playbackRate AudioParam descriptors
+ * shared by all SoundTouchJS worklet processors.
+ */
+export const STANDARD_PARAMETER_DESCRIPTORS: ParameterDescriptor[] = [
+  {
+    name: 'pitch',
+    defaultValue: 1.0,
+    minValue: 0.1,
+    maxValue: 8.0,
+    automationRate: 'k-rate',
+  },
+  {
+    name: 'pitchSemitones',
+    defaultValue: 0,
+    minValue: -24,
+    maxValue: 24,
+    automationRate: 'k-rate',
+  },
+  {
+    name: 'playbackRate',
+    defaultValue: 1.0,
+    minValue: 0.1,
+    maxValue: 8.0,
+    automationRate: 'k-rate',
+  },
+];
+
+export interface SetInterpolationStrategyMessage {
+  type: 'set-interpolation-strategy';
+  strategy: RateTransposerInterpolationStrategy;
+}
+
+export interface SetInterpolationStrategyParamsMessage {
+  type: 'set-interpolation-strategy-params';
+  params: Partial<InterpolationStrategyParams>;
+}
+
+export interface SetStretchParametersMessage {
+  type: 'set-stretch-parameters';
+  params: StretchParameters;
+}
+
+export type ProcessorMessage =
+  | SetInterpolationStrategyMessage
+  | SetInterpolationStrategyParamsMessage
+  | SetStretchParametersMessage;
+
+/**
+ * Data returned by {@link SoundTouchProcessorBase.processCore} after a render block.
+ *
+ * @remarks
+ * Contains routing arrays (for post-extraction overrides), counters, and the
+ * RMS/peak values computed during extraction. Subclasses that override
+ * `extractSamples` may return `outputRms: 0, outputPeak: 0` when they do not
+ * compute those metrics.
+ */
+export interface ProcessCoreResult {
+  /** Number of frames in this render block. */
+  frameCount: number;
+  /** Number of frames extracted from the output buffer (≤ frameCount). */
+  toExtract: number;
+  /** Frames available in the output buffer before extraction. */
+  available: number;
+  /** Left-channel input view for this render block. */
+  leftInput: Float32Array;
+  /** Right-channel input view (same as leftInput for mono sources). */
+  rightInput: Float32Array;
+  /** Left-channel output view written during extraction. */
+  leftOutput: Float32Array;
+  /** Right-channel output view written during extraction. */
+  rightOutput: Float32Array;
+  /** RMS of the extracted block (both channels, 0 if not computed). */
+  outputRms: number;
+  /** Peak amplitude of the extracted block (0 if not computed). */
+  outputPeak: number;
+}
+
+===== packages/worklet-base/src/worklet-globals.d.ts =====
+
+// Ambient type declarations for the AudioWorklet global scope.
+// Processors run in AudioWorkletGlobalScope, not the standard browser or
+// worker scope, so these globals must be declared explicitly.
+
+interface MessagePort {
+  onmessage: ((ev: MessageEvent<any>) => void) | null;
+  onmessageerror: ((ev: MessageEvent<any>) => void) | null;
+  postMessage(message: unknown, transfer?: unknown[]): void;
+  start(): void;
+  close(): void;
+}
+
+interface MessageEvent<T = unknown> {
+  readonly data: T;
+  readonly origin: string;
+  readonly lastEventId: string;
+  readonly source: unknown;
+  readonly ports: readonly MessagePort[];
+}
+
+interface Console {
+  log(...data: unknown[]): void;
+  info(...data: unknown[]): void;
+  warn(...data: unknown[]): void;
+  error(...data: unknown[]): void;
+  debug(...data: unknown[]): void;
+}
+
+declare const console: Console;
+
+declare class AudioWorkletProcessor {
+  readonly port: MessagePort;
+  process(
+    inputs: Float32Array[][],
+    outputs: Float32Array[][],
+    parameters: Record<string, Float32Array>,
+  ): boolean;
+  constructor(options?: {
+    numberOfInputs?: number;
+    numberOfOutputs?: number;
+    outputChannelCount?: number[];
+    parameterData?: Record<string, number>;
+    processorOptions?: unknown;
+  });
+}
+
+declare function registerProcessor<T extends AudioWorkletProcessor>(
+  name: string,
+  processorCtor: new (...args: any[]) => T,
+): void;
+
+declare const sampleRate: number;
+declare const currentFrame: number;
+declare const currentTime: number;

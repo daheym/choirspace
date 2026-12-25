@@ -1,0 +1,69 @@
+Choirspace · Software sources and license information
+
+This site includes independent third-party works. Their own licenses and
+permissions remain in force. License texts and acknowledgements are at
+/licenses/DEPENDENCIES.txt. Open /impressum to find the operator.
+
+Original Choirspace application and four tools (three Sibelius scripts and the Python voice exporter)
+Copyright (c) 2026 Daniel Hey
+Licensed under the PolyForm Noncommercial License 1.0.0.
+https://polyformproject.org/licenses/noncommercial/1.0.0
+This does not change the license of any component listed below.
+
+alphaTab 1.8.3 · MPL-2.0
+Copyright © 2026, Daniel Kuschny and Contributors. All rights reserved.
+Local source for the browser modules, compiler worker, worker and worklet
+/licenses/ALPHATAB-SOURCE.json (UTF-8 path-to-source map including the fix)
+Full upstream source for this release of alphaTab, including its web worker and worklet
+https://github.com/CoderLine/alphaTab/tree/9d0142eee2b1175dfd36e839ddbd867aed9e454e
+https://github.com/CoderLine/alphaTab/archive/9d0142eee2b1175dfd36e839ddbd867aed9e454e.tar.gz
+The tempo correction is the only change to this library. Obtain it at
+/alphatab/MusicXmlImporter.ts.txt (modified TypeScript source)
+/alphatab/alphaTab.core.mjs (readable JavaScript used for the combined worker)
+/alphatab/tempo.patch (difference from the npm distribution)
+/alphatab/LOCAL_PATCHES.md (change record)
+/alphatab/LICENSE (MPL-2.0 text)
+/alphatab/LICENSE.header (additional credits)
+/licenses/Xiph-COPYING.txt (libvorbis)
+
+SoundTouchJS 2.1.1 · MPL-2.0
+Copyright (c) Olli Parviainen, Ryan Berdeen, Jakub Fiala and Steve 'Cutter' Blades.
+Audio worklet, core, worklet base and Lanczos interpolation strategy.
+Source at /licenses/SOUNDTOUCH-SOURCE.txt and the full project at
+https://github.com/cutterbl/SoundTouchJS/tree/d9e39a7ddcf74c7a145bbba45856f30068c82b79
+https://github.com/cutterbl/SoundTouchJS/archive/d9e39a7ddcf74c7a145bbba45856f30068c82b79.tar.gz
+These files are unmodified. MPL-2.0 terms apply to the covered source
+files, including the alphaTab corrections. You may obtain a copy of the
+MPL at https://mozilla.org/MPL/2.0/ and exercise its rights independently.
+
+Fonts and playback data
+Geist Sans and Mono from geist 1.10.0, SIL OFL 1.1. See DEPENDENCIES.txt.
+Bravura, SIL OFL 1.1 with Reserved Font Name. See /alphatab/font/Bravura-OFL.txt.
+FreePats Upright Piano KW (2022-02-21), CC0 1.0 Universal.
+Gonzalo and Roberto recorded the Kawai upright in January 2017.
+Roberto edited the recordings. Choirspace selects and processes soft notes.
+See /licenses/CC0-1.0.txt and /licenses/Upright-KW.txt.
+
+OpenSheetMusicDisplay 2.2.0, copyright 2019 PhonicScore, BSD-3-Clause
+https://github.com/opensheetmusicdisplay/opensheetmusicdisplay/tree/34059f116765ed9a8dba01c6a96c7a9677a045f0
+The notation bundle uses VexFlow and MusicXML archive readers. See
+DEPENDENCIES.txt for patched VexFlow 1.2.93, loglevel 1.9.2 and
+typescript-collections 1.3.3. JSZip 3.10.1 (MIT option) embeds lie 3.3.0,
+immediate 3.0.6, setimmediate 1.0.5 and pako 1.0.5 (MIT and zlib notices
+as for the separately installed pako 1.0.11).
+PDF rendering uses react-pdf 10.4.1 (MIT) and PDF.js 5.4.296 (Apache-2.0).
+Serwist 9.5.11 powers the service worker.
+
+Downloadable notation tools
+For the four PolyForm scripts keep the terms or URL with copies.
+ChoirspaceExportMeasurePlaybackMap.qml is independent editable source.
+Copyright (c) 2026 Daniel Hey. GPL-3.0-only. No PolyForm restrictions.
+See /licenses/GPL-3.0.txt. Keep COPYING with the source when sharing.
+/downloads/musescore-plugins/ChoirspaceExportMeasurePlaybackMap.zip
+contains both, installation help and host notices. Earlier grants stand.
+The separate host applications, their libraries and
+scores are not included. Check the terms of your notation software before
+installation or redistribution. Their names identify compatibility only.
+
+The site does not send files to the linked source repositories. Opening
+an external link connects your browser to that destination.

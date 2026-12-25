@@ -1,0 +1,130 @@
+name: Choirspace checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  quality:
+    name: Code, documentation, browser and production build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install pnpm from packageManager
+        uses: pnpm/action-setup@a15d269cd4658e1107c09f1fabf4cbd7bd1f308a # v4.4.0
+      - name: Install pinned dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Check source, dependencies and documentation
+        run: |
+          pnpm run test:release
+          pnpm run test:licenses
+          pnpm lint
+          pnpm typecheck
+          pnpm run test:core
+          pnpm run audit:supabase-connections
+          python3 scripts/musescore-export-resource-check.py
+      - name: Install browsers
+        run: pnpm exec playwright install --with-deps chromium webkit
+      - name: Exercise local browser fixtures
+        run: |
+          pnpm run test:browser
+          node scripts/tone-playback-browser-check.mjs --webkit
+          node scripts/voice-mixer-browser-check.mjs --webkit
+      - name: Verify the documented local setup and production build
+        run: |
+          pnpm db:bootstrap
+          pnpm run test:local-database
+          pnpm run test:database-types
+          pnpm build
+          pnpm run test:client-artifacts
+          node scripts/offline-restart-check.mjs
+          git diff --exit-code
+
+  local-database-regression:
+    name: Roles, Auth, Storage, latency and member workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install pnpm from packageManager
+        uses: pnpm/action-setup@a15d269cd4658e1107c09f1fabf4cbd7bd1f308a # v4.4.0
+      - name: Install pinned dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Verify settings and migration history
+        run: |
+          pnpm run test:db-config
+          pnpm run test:db-history
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Exercise the SQL suite and browser workflows on disposable services
+        run: pnpm run test:db-replay -- --full --with-auth --with-browser
+      - name: Exercise MusicXML through PostgREST
+        run: pnpm run test:musicxml-query-contract
+
+  empty-bootstrap-regression:
+    name: First owner, migration, cleanup and restore
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install pnpm from packageManager
+        uses: pnpm/action-setup@a15d269cd4658e1107c09f1fabf4cbd7bd1f308a # v4.4.0
+      - name: Install pinned dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Verify empty installation and forward migration
+        run: pnpm run test:db-bootstrap
+      - name: Verify populated upgrades and paged offline access
+        run: |
+          node scripts/product-upgrade-check.mjs
+          node scripts/product-offline-api-check.mjs
+      - name: Check first owner and invitation safety
+        run: pnpm run test:setup-installation
+      - name: Verify storage cleanup and replacement races
+        run: pnpm run test:storage-janitor:local
+      # This isolated backup smoke test creates its own scratch cluster
+      # with the runner's matching server and tools. Supabase uses PG 17.
+      - name: Verify archive integrity and restore to a temporary database
+        env:
+          SUPABASE_BACKUP_INTEGRATION: "1"
+        run: |
+          export SUPABASE_BACKUP_PG_BIN="$(pg_config --bindir)"
+          test -x "$SUPABASE_BACKUP_PG_BIN/initdb"
+          pnpm run test:backup

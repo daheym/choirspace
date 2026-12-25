@@ -1,0 +1,229 @@
+@import "tailwindcss";
+
+:root,
+html[data-theme="light"] {
+  color-scheme: light;
+  --workspace-bg: #f5f8fa;
+  --workspace-surface: #ffffff;
+  --workspace-surface-muted: #eef3f7;
+  --workspace-surface-raised: #ffffff;
+  --workspace-border: #c8d5df;
+  --workspace-border-strong: #9fb4c5;
+  --workspace-text: #162536;
+  --workspace-text-muted: #56738f;
+  --workspace-accent: #415a77;
+  --workspace-accent-hover: #334a65;
+  --workspace-accent-soft: #e3ebf1;
+  --workspace-accent-text: #415a77;
+  --workspace-success: #3f7652;
+  --workspace-success-soft: #e9f3ec;
+  --workspace-success-border: #aacbb5;
+  --workspace-warning: #82630d;
+  --workspace-warning-soft: #faf3dc;
+  --workspace-danger: #a34242;
+  --workspace-danger-soft: #faeceb;
+  --workspace-info: #415a77;
+  --workspace-info-soft: #e3ebf1;
+  --workspace-focus: #5f7f9f;
+  --workspace-on-accent: #ffffff;
+  --workspace-shadow: 0 1px 2px rgb(22 37 54 / 0.07);
+  --workspace-shadow-raised: 0 8px 24px rgb(22 37 54 / 0.11);
+  --workspace-page: var(--workspace-bg);
+  --workspace-ink: var(--workspace-text);
+  --workspace-muted: var(--workspace-text-muted);
+  --workspace-chip: var(--workspace-surface-muted);
+
+  /* Existing utility aliases remain stable while the app migrates to semantic primitives. */
+  --background: var(--workspace-bg);
+  --foreground: var(--workspace-text);
+  --surface: var(--workspace-surface);
+  --surface-muted: var(--workspace-surface-muted);
+  --border-subtle: var(--workspace-border);
+  --border-strong: var(--workspace-border-strong);
+  --text-muted: var(--workspace-text-muted);
+  --text-soft: var(--workspace-text-muted);
+  --text-body: var(--workspace-text);
+  --heading: var(--workspace-text);
+  --accent-muted: var(--workspace-accent-soft);
+  --accent-border: var(--workspace-border-strong);
+  --accent: var(--workspace-accent);
+  --accent-strong: var(--workspace-accent);
+  --accent-text: var(--workspace-accent-text);
+  --accent-on: var(--workspace-on-accent);
+  --highlight-soft: var(--workspace-accent-soft);
+  --highlight-text: var(--workspace-accent-text);
+  --warning-surface: var(--workspace-warning-soft);
+  --warning-border: #dfc46c;
+  --warning-text: var(--workspace-warning);
+  --danger-surface: var(--workspace-danger-soft);
+  --danger-border: #e2a5a2;
+  --danger-text: var(--workspace-danger);
+  --info-surface: var(--workspace-info-soft);
+  --info-border: #a7bac9;
+  --info-text: var(--workspace-info);
+  --shadow-color: 22 37 54;
+  --app-font-serif: Georgia, "Times New Roman", Times, serif;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --workspace-bg: #0d1b2a;
+  --workspace-surface: #1b263b;
+  --workspace-surface-muted: #22324a;
+  --workspace-surface-raised: #22324a;
+  --workspace-border: #415a77;
+  --workspace-border-strong: #5f7794;
+  --workspace-text: #e0e1dd;
+  --workspace-text-muted: #a3b2c4;
+  --workspace-accent: #778da9;
+  --workspace-accent-hover: #91a4bd;
+  --workspace-accent-soft: #293d58;
+  --workspace-accent-text: #d3dbe4;
+  --workspace-success: #8ec49e;
+  --workspace-success-soft: #20382a;
+  --workspace-success-border: #486b53;
+  --workspace-warning: #e2c574;
+  --workspace-warning-soft: #3a321c;
+  --workspace-danger: #eca29e;
+  --workspace-danger-soft: #412526;
+  --workspace-info: #a9bdd3;
+  --workspace-info-soft: #263a54;
+  --workspace-focus: #a9bdd3;
+  --workspace-on-accent: #0d1b2a;
+  --workspace-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  --workspace-shadow-raised: 0 12px 32px rgb(0 0 0 / 0.3);
+  --warning-border: #756533;
+  --danger-border: #754142;
+  --info-border: #526d8a;
+  --shadow-color: 0 0 0;
+}
+
+@theme inline {
+  --color-background: var(--workspace-bg);
+  --color-foreground: var(--workspace-text);
+  --font-sans: var(--font-geist-sans);
+  --font-serif: var(--app-font-serif);
+  --font-mono: var(--font-geist-mono);
+  --color-ivory-50: var(--workspace-bg);
+  --color-slate-50: var(--workspace-surface-muted);
+  --color-slate-100: var(--workspace-surface-muted);
+  --color-slate-200: var(--workspace-border);
+  --color-slate-300: var(--workspace-border-strong);
+  --color-slate-400: var(--workspace-border-strong);
+  --color-slate-500: var(--workspace-text-muted);
+  --color-slate-600: var(--workspace-text-muted);
+  --color-slate-700: var(--workspace-text);
+  --color-slate-800: var(--workspace-text);
+  --color-slate-900: var(--workspace-text);
+  --color-slate-950: var(--workspace-text);
+  --color-teal-50: var(--workspace-accent-soft);
+  --color-teal-100: var(--workspace-accent-soft);
+  --color-teal-200: var(--workspace-border-strong);
+  --color-teal-500: var(--workspace-accent);
+  --color-teal-600: var(--workspace-accent);
+  --color-teal-700: var(--workspace-accent);
+  --color-teal-800: var(--workspace-accent-text);
+  --color-teal-900: var(--workspace-accent-text);
+  --color-coral-100: var(--workspace-accent-soft);
+  --color-coral-800: var(--workspace-accent-text);
+  --color-amber-50: var(--workspace-warning-soft);
+  --color-amber-100: var(--workspace-warning-soft);
+  --color-amber-200: var(--warning-border);
+  --color-amber-300: var(--warning-border);
+  --color-amber-800: var(--workspace-warning);
+  --color-amber-900: var(--workspace-warning);
+  --color-red-50: var(--workspace-danger-soft);
+  --color-red-100: var(--workspace-danger-soft);
+  --color-red-200: var(--danger-border);
+  --color-red-300: var(--danger-border);
+  --color-red-700: var(--workspace-danger);
+  --color-red-800: var(--workspace-danger);
+  --color-sky-50: var(--workspace-info-soft);
+  --color-sky-100: var(--workspace-info-soft);
+  --color-sky-300: var(--info-border);
+  --color-sky-900: var(--workspace-info);
+}
+
+html {
+  background: var(--workspace-bg);
+  scroll-padding-top: 5.5rem;
+}
+
+body {
+  min-width: 320px;
+  background: var(--workspace-bg);
+  color: var(--workspace-text);
+}
+
+::selection {
+  background: var(--workspace-accent-soft);
+  color: var(--workspace-text);
+}
+
+.bg-white {
+  background-color: var(--workspace-surface);
+}
+
+.text-white {
+  color: var(--workspace-on-accent);
+}
+
+.shadow-sm {
+  box-shadow: var(--workspace-shadow);
+}
+
+button,
+a,
+input,
+select,
+textarea,
+summary {
+  touch-action: manipulation;
+}
+
+:where(a, button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--workspace-focus);
+  outline-offset: 2px;
+}
+
+input,
+select,
+textarea {
+  accent-color: var(--workspace-accent);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--workspace-text-muted);
+  opacity: 0.8;
+}
+
+.workspace-scrollbar {
+  scrollbar-color: var(--workspace-border-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.alphatab-exercise .at-cursor-bar {
+  background: color-mix(in srgb, var(--workspace-accent) 25%, transparent);
+}
+
+.alphatab-exercise .at-cursor-beat {
+  background: var(--workspace-border-strong);
+  width: 3px;
+}
+
+.alphatab-exercise .at-highlight * {
+  fill: var(--workspace-bg);
+  stroke: var(--workspace-bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

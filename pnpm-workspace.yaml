@@ -1,0 +1,25 @@
+allowBuilds:
+  '@parcel/watcher': true
+  '@swc/core': true
+  esbuild: true
+  gl: false
+  sharp: true
+  supabase: true
+  unrs-resolver: true
+
+# Keep nested build and runtime dependencies on patched releases. Recheck
+# with the lockfile audit, Serwist build and import tests before removal.
+overrides:
+  browserslist@4.28.2: 4.28.9
+  baseline-browser-mapping@<2.11.0: 2.11.46
+  brace-expansion@1: 1.1.22
+  brace-expansion@5: 5.1.6
+  source-map-js@1: 1.3.0
+  zod@4: 4.6.7
+  undici@6: 6.29.2
+  minimatch@10: 11.0.20
+  glob@13: 14.0.6
+  tar@7: 8.1.10
+  cross-spawn@7: 7.1.2
+  semver@7: 7.8.6
+  semver@6: 6.3.2

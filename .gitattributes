@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.woff* binary
+*.otf binary
+*.eot binary
+*.png binary
+*.sf2 binary
+*.mp3 binary
+*.pdf binary
+LICENSE -text
+*.plg binary
+*.zip binary

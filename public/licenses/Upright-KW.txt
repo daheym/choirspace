@@ -1,0 +1,15 @@
+FreePats Upright Piano KW (2022-02-21)
+CC0 1.0 Universal | /licenses/CC0-1.0.txt
+https://creativecommons.org/publicdomain/zero/1.0/
+https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html#UprightKW
+https://freepats.zenvoid.org/Piano/UprightPianoKW/UprightPianoKW-SFZ+FLAC-20220221.7z
+SHA-256 3a66da3b25a2fd9499d90bcf09f1aee4431825796e249361b48af59b1201e703
+
+Gonzalo and Roberto recorded a Kawai upright with a Zoom H1 in January
+2017. Roberto edited the recordings. Thanks to Inma Martínez de Miguel
+for access to her piano and Claudia Marín Martínez for her support.
+
+Choirspace includes 23 soft notes mixed to mono and resampled at 22050 Hz
+with balanced gains, shorter crossfaded loops and playback tuning offsets.
+The bank in lib/practice/upright-kw/manifest.json is CC0. The application
+and its playback engine retain their own terms.

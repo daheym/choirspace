@@ -1,0 +1,37 @@
+--- a/alphaTab.core.mjs
++++ b/alphaTab.core.mjs
+@@ -23618,7 +23618,8 @@
+ 				}
+ 				break;
+ 			case "metronome":
+-				this._parseMetronome(direction, masterBar, getRatioPosition());
++				// Choirspace tempo patch: explicit playback tempo wins over display markings.
++				if (!(tempo > 0)) this._parseMetronome(direction, masterBar, getRatioPosition());
+ 				break;
+ 			case "octave-shift":
+ 				this._nextBeatOttavia = this._parseOctaveShift(direction);
+@@ -23651,6 +23652,7 @@
+ 	_parseMetronome(element, masterBar, ratioPosition) {
+ 		let unit = null;
+ 		let perMinute = -1;
++		let dots = 0;
+ 		for (const c of element.childElements()) switch (c.localName) {
+ 			case "beat-unit":
+ 				unit = this._parseBeatDuration(c);
+@@ -23658,11 +23660,15 @@
+ 			case "per-minute":
+ 				perMinute = Number.parseFloat(c.innerText);
+ 				break;
++			case "beat-unit-dot":
++				dots++;
++				break;
+ 		}
+ 		if (unit !== null && perMinute > 0) {
+ 			const tempoAutomation = new Automation();
+ 			tempoAutomation.type = AutomationType.Tempo;
+-			tempoAutomation.value = perMinute * (unit / 4);
++			// Choirspace tempo patch: convert the written beat (including dots) to quarters.
++			tempoAutomation.value = perMinute * (MidiUtils.toTicks(unit) / MidiUtils.QuarterTime) * (2 - 2 ** -dots);
+ 			tempoAutomation.ratioPosition = ratioPosition;
+ 			if (!this._hasSameTempo(masterBar, tempoAutomation)) masterBar.tempoAutomations.push(tempoAutomation);
+ 		}
